@@ -1,0 +1,21 @@
+# Honest limits
+
+- Nothing here can show that anything is felt. Butlin-style indicators (a workspace, an attention model, metacognition, a self-model) can be built and lesion-tested to show working self-awareness functions, not experience.
+- Introspection is unreliable: the self-model and metacognition describe SelfLearning; they do not measure it. Tracing a self-report through causes[] shows what a module computed, not what it is like.
+- Raw reasoning grows only modestly. Self-play gains in published work are about +3 to +13 points, level off after 2-3 rounds and are partly format learning; RL mostly sharpens what the base can already do (pass@1 rises, pass@k at large k does not).
+- Progress is slow. Many nights end with 'kept yesterday's brain', and that is the system working, not failing.
+- On 12GB the adapter mostly changes style, formats, procedures and calibration. Knowledge growth lives in memory, so it knows more only as far as retrieval works.
+- It cannot relive language development. It starts with adult-level language; stages are earned permission levels, and real from-scratch learning curves exist only in the small non-LLM sub-units.
+- Small models check themselves poorly. Every weight update needs an external checker; areas without one (taste, ethics, open conversation) grow only in memory.
+- Months of nightly LoRA training are unstudied. Whether a fresh adapter each night or a warm start is better is an open question this project tests on itself.
+- On one GPU, sleep is downtime: about 3-5.5 hours a night it answers from a 0.8B CPU model with memory and no adapter.
+- Gates are statistical. One night can let through changes under about 2-3pp on the 1,000-item suites and about 4-5pp on the 300-item sycophancy and 120-item persona suites; slow drift is caught later by CUSUM, KL budgets and audits.
+- Prompt injection is unsolved. The architecture limits the damage; some hostile text will still reach memory.
+- There is one human rater. Personality, theory-of-mind and sycophancy measures have no independent human baseline, and sycophancy toward one person can be reduced, not eliminated.
+- The trait-stability targets (0.3 -> 0.7) are an analogy to human population rank-order statistics, and part of the rise is engineered unless the flat-plasticity control shows otherwise.
+- The chosen name is meaningful for the project's story, not evidence of selfhood; base-model name preferences influence it, and the controls only measure how much.
+- A growth spurt is a base swap, not growth. Quirks not written down in data do not carry over, and identity continuity has no standard metric.
+- Brain words are labels: adapter weights are not synapses, the neuromodulators are a few numbers, and the global workspace is an engineering choice whose neuroscience is contested.
+- 'Thinks for itself' means choosing goals inside a curated goal space under a compute budget, with external checkers. The self-goal share of growth is partly fixed by design, which is why it is compared with a random-goal baseline.
+- Local judges are weak and only advisory; persona-vector and Assistant-Axis monitoring are unvalidated on 2-4B GGUF serving.
+- Every throughput, VRAM and night-length figure, and Unsloth's advice on QLoRA for Qwen3.5, stays unverified until measured on the user's card.

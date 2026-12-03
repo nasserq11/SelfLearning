@@ -1,0 +1,34 @@
+# SelfLearning never commits private or large data (see docs/PLAN.md, section 12).
+# Memories, conversations, database and backups
+/data/
+/var/
+*.dump
+*.sql.gz
+# Corpus, datasets, manifests, eval logs
+/corpus/
+/datasets/
+/manifests/
+/evallogs/
+# Models, adapters, checkpoints
+*.gguf
+*.safetensors
+*.bin
+*.pt
+/models/
+/adapters/
+/checkpoints/
+# Keys and secrets
+*.key
+*.pem
+*.minisign
+*.age
+.env
+secrets/
+# Plaintext exam, probe, quiz and canary items
+/evals/items/
+# Python and tooling
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/

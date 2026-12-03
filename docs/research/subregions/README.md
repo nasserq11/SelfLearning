@@ -1,0 +1,11 @@
+# Sub-regions research: how brain regions split into sub-units, local competition, specialist growth and how to deploy sub-units
+
+Each researcher's report was checked by an independent fact-checker; the brief combines both. Markdown for reading, JSON as the raw record.
+
+- [Combined, fact-checked brief](brief.md) ([json](brief.json))
+- [Combined brief: Running 50-100 small cooperating services on one homelab VM: containers vs processes vs in-process actors (fact-check as of 2026-12-02)](fact-check-deployment.md) ([json](fact-check-deployment.json))
+- [Combined brief: Growing a modular brain: libraries of LoRA specialists, routing, adding and pruning specialists over time (2023-2026). Fact-check run 2026-12-02. Access limits: arxiv.org, aclanthology.org, openreview.net and huggingface.co were blocked by the network policy, and the shared WebSearch budget was already used up. Verification therefore relied on primary GitHub sources (raw.githubusercontent.com: vLLM, llama.cpp, SGLang, PEFT, and paper repos) and PyPI release metadata. Paper-level numbers I could not open are marked [memory] or unverifiable.](fact-check-specialists.md) ([json](fact-check-specialists.json))
+- [Combined brief: Internal subdivisions of brain regions, their computational roles, and which are worth building as software sub-units. Adversarial fact-check as of 2026-12-02. Software claims were checked against primary GitHub sources. Neuroscience claims were checked from memory only, because arxiv.org and docs.vllm.ai were unreachable and the shared web-search budget was already used up.](fact-check-subanatomy.md) ([json](fact-check-subanatomy.json))
+- [Researcher report: Running 50-100 small cooperating services on one homelab VM: containers vs processes vs in-process actors (Gestalt sub-units)](report-deployment.md) ([json](report-deployment.json))
+- [Researcher report: Growing a modular brain: libraries of LoRA specialists, routing, adding and pruning specialists over time (2023-2026)](report-specialists.md) ([json](report-specialists.json))
+- [Researcher report: Internal subdivisions of brain regions, their computational roles, and which are worth building as software sub-units](report-subanatomy.md) ([json](report-subanatomy.json))
