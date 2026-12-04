@@ -141,7 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument(
         "--night",
         default="qwen3.5-0.8b:Q4_K_M,qwen3.5-2b:Q4_K_M",
-        help="night-responder candidates as model:quant; the first is the night_responder entry",
+        help="night-responder candidates as model:quant; the first is the night_responder "
+        "entry; none: skip it (night_responder: null)",
     )
     b.add_argument("--night-threads", type=int, default=4)
     b.add_argument(
@@ -177,6 +178,76 @@ def build_parser() -> argparse.ArgumentParser:
         "steady-state temperature (default 10; 0 = no soak, temp_c_at_85pct_power stays null)",
     )
     b.add_argument("--threads", type=int)
+    m = b.add_argument_group("more measurements (a test rental uses them)")
+    m.add_argument(
+        "--seqs",
+        default="1024,2048",
+        help="training sequence lengths, ascending; must include 1024 and 2048 (default "
+        "1024,2048). A length that runs out of memory skips the longer ones",
+    )
+    m.add_argument(
+        "--max-step-s",
+        type=float,
+        default=0.0,
+        help="skip the longer lengths once a training step takes longer than this (0 = never)",
+    )
+    m.add_argument(
+        "--linear-attn",
+        choices=("auto", "torch"),
+        default="auto",
+        help="Qwen3.5's Gated-DeltaNet kernels for the measured run: auto (fla and "
+        "causal-conv1d if installed) or torch (the slow reference path)",
+    )
+    m.add_argument(
+        "--compare-backends",
+        action="store_true",
+        help="also measure the other trainer backend (plain PEFT next to Unsloth): train_variants",
+    )
+    m.add_argument(
+        "--compare-linear-attn",
+        action="store_true",
+        help="also measure with the linear-attention kernels forced to the torch fallback",
+    )
+    m.add_argument(
+        "--compare-steps",
+        type=int,
+        default=1,
+        help="measured steps per length of the torch-fallback comparison (default 1)",
+    )
+    m.add_argument(
+        "--compare-batch",
+        type=int,
+        default=0,
+        metavar="ROWS",
+        help="also measure ROWS rows per micro-batch (16/ROWS micro-batches, still 16 rows a "
+        "step) without gradient checkpointing: what a GPU with memory to spare could run "
+        "(1, 2, 4, 8 or 16; default 0: no such run)",
+    )
+    m.add_argument(
+        "--gate-slots",
+        default="4",
+        help="gate throughput at these llama-server slot counts, e.g. 4,16 (default 4, "
+        "llm-eval's -np 4); none: no gate measurement",
+    )
+    m.add_argument("--gate-requests-per-slot", type=int, default=8)
+    m.add_argument("--gate-prompt-tokens", type=int, default=512)
+    m.add_argument("--gate-gen-tokens", type=int, default=48)
+    m.add_argument(
+        "--night-estimate",
+        action="store_true",
+        help="add night_estimate per model: a learning night computed from the measured rates",
+    )
+    m.add_argument(
+        "--night-tokens",
+        default="600000,3000000",
+        help="training tokens of a night for the estimate (default 0.6M and 3.0M)",
+    )
+    m.add_argument(
+        "--night-gate-requests",
+        type=int,
+        default=7000,
+        help="gate requests of a night for the estimate (default 7000)",
+    )
     return parser
 
 
@@ -337,6 +408,8 @@ def cmd_smoke(args: argparse.Namespace, repo: Path) -> int:
 
 
 def _night_candidates(text: str) -> tuple[tuple[str, str], ...]:
+    if text.strip().lower() == "none":
+        return ()
     pairs = []
     for item in (part.strip() for part in text.split(",")):
         model, sep, quant = item.partition(":")
@@ -346,9 +419,33 @@ def _night_candidates(text: str) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def cmd_bench(args: argparse.Namespace, repo: Path) -> int:
-    from .bench_cmd import BenchOptions, run_bench
+def _night_tokens(text: str) -> tuple[int, ...]:
+    try:
+        values = tuple(int(float(s)) for s in text.split(",") if s.strip())
+    except ValueError as exc:
+        raise ValueError(f"--night-tokens wants numbers like 600000,3000000, got {text!r}") from exc
+    if not values or any(v <= 0 for v in values):
+        raise ValueError(f"--night-tokens wants positive numbers, got {text!r}")
+    return values
 
+
+def cmd_bench(args: argparse.Namespace, repo: Path) -> int:
+    from .bench_cmd import BenchOptions, check_batch_rows, parse_counts, parse_seqs, run_bench
+
+    # Checked before anything runs: a bad list would otherwise fail after hours.
+    seqs = parse_seqs(args.seqs)
+    gate_slots = parse_counts(args.gate_slots, "--gate-slots")
+    night_tokens = _night_tokens(args.night_tokens)
+    compare_batch = check_batch_rows(args.compare_batch)
+    for flag, value in (
+        ("--compare-steps", args.compare_steps),
+        ("--gate-requests-per-slot", args.gate_requests_per_slot),
+        ("--gate-prompt-tokens", args.gate_prompt_tokens),
+        ("--gate-gen-tokens", args.gate_gen_tokens),
+        ("--night-gate-requests", args.night_gate_requests),
+    ):
+        if value <= 0:
+            raise ValueError(f"{flag} must be positive, got {value}")
     lock = _lock(repo)
     runner = make_runner(args, repo, lock)
     tier = _tier(repo, runner.out)
@@ -381,6 +478,20 @@ def cmd_bench(args: argparse.Namespace, repo: Path) -> int:
         power_pct=args.power_pct,
         soak_minutes=max(0.0, args.soak_minutes),
         fallback=not args.no_fallback,
+        seqs=seqs,
+        linear_attn=args.linear_attn,
+        compare_backends=args.compare_backends,
+        compare_linear_attn=args.compare_linear_attn,
+        compare_steps=args.compare_steps,
+        compare_batch=compare_batch,
+        max_step_s=max(0.0, args.max_step_s),
+        gate_slots=gate_slots,
+        gate_requests_per_slot=args.gate_requests_per_slot,
+        gate_prompt_tokens=args.gate_prompt_tokens,
+        gate_gen_tokens=args.gate_gen_tokens,
+        night_estimate=args.night_estimate,
+        night_tokens=night_tokens,
+        night_gate_requests=args.night_gate_requests,
     )
     runner.out(f"bench ({runner.kind} runner), work directory {run_root}")
     return run_bench(runner, opts)

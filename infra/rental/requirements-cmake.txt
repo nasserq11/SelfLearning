@@ -1,0 +1,12 @@
+# CMake for building llama.cpp on a test rental whose own cmake is missing or older than
+# 3.18 (the pinned llama.cpp's ggml/src/ggml-cuda/CMakeLists.txt needs 3.18; Ubuntu 20.04
+# ships 3.16). infra/rental/run-test.sh (phase tools) installs it into
+# <work>/venv-cmake and links <work>/bin/cmake; a recent enough cmake on the machine is
+# used as it is.
+#   3.31.10: the newest 3.x release on PyPI (checked 2026-12-04), so the 3.x behaviour the
+#   box's Ubuntu cmake (3.28) has, not CMake 4's stricter policies. PyPI has two manylinux
+#   x86_64 wheels; pip picks one by the machine's glibc, so both hashes are listed.
+# Installed with: pip install --no-deps --require-hashes --only-binary=:all: -r <this file>
+cmake==3.31.10 \
+    --hash=sha256:2f766bb46367e5e0559fa33184653754bce044583a06014dcaebf8e6dff8a1f1 \
+    --hash=sha256:3c17bb24dba15f8ecc3fd706afe04264410ef88796f4115c119327c961d5dc57

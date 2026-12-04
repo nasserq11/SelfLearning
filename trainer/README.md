@@ -86,8 +86,37 @@ The smoke-test learning rate is a flag (`--lr`, default 1e-3; nightly training u
 
 `brainctl bench` measures, per base model, serving speed and first-token latency with the
 llm-main flags; peak VRAM and optimizer-step time at sequence 1024 and 2048; adapter
-conversion time (convert and fit, as a night runs it) and server restart time; then the CPU
+conversion time (convert and fit, as a night runs it) and server restart time; gate
+throughput (short generations, as many at a time as llm-eval's 4 slots); then the CPU
 night-responder candidates; then the GPU power limit.
+
+Options a test rental uses (infra/rental/run-test.sh, [docs/TEST-RENTAL.md](../docs/TEST-RENTAL.md));
+the defaults keep the M0 file as it was:
+
+| Option | What it adds to capacity.yaml |
+|---|---|
+| `--seqs 1024,2048,4096,8192` | `train.seq<N>` for every length (1024 and 2048 must be in the list). A length that runs out of memory ends the run: the longer ones are `skipped`, `ok: false`; so is every length after one slower than `--max-step-s` |
+| `--compare-backends` | `train_variants.peft` (or `.unsloth`): the same lengths with the other trainer backend, and `step_time_ratio_vs_train` |
+| `--compare-linear-attn` | `train_variants.<backend>-torch-linear-attn`: the same backend with Qwen3.5's fast Gated-DeltaNet kernels hidden (`--compare-steps`, default 1) |
+| `--compare-batch 4` | `train_variants.<backend>-batch4-no-checkpointing`: the same backend with 4 rows per micro-batch (4 micro-batches: still 16 rows a step) and gradient checkpointing off, what a GPU with memory to spare (a rented H200) could train with; the nights on the box keep 1 row and checkpointing |
+| `--gate-slots 4,16` | `gate.np4`, `gate.np16`: requests per second, tokens per second and latency of 512-token prompts with 48-token replies, as many at a time as the server has slots (default `4`; `none` skips it). A gate run that fails, or a server that does not start, is recorded as `{slots, error}` and the file is still written |
+| `--night-estimate` | `night_estimate`: a night's training (`--night-tokens`, default 0.6M and 3.0M tokens) at the measured rate at seq 2048, the adapter conversion, two server starts and the gate (`--night-gate-requests`, default 7,000), marked `estimate: true`; with `--compare-batch` also `train_min_batched`, the same tokens at the batched rate |
+| `--night none` | no night-responder run (`night_responder: null`) |
+
+- **Linear attention.** Every train phase records `linear_attention`: which implementation
+  the model's Gated-DeltaNet layers call (read from the globals their forward sees, so a
+  patched copy of transformers' code counts), `fast_path` `full` (fla and causal-conv1d),
+  `partial` or `none` (transformers' torch reference code), the package versions, and
+  `fallback_warnings`: transformers' own "falling back to its reference PyTorch
+  implementation" warnings during the run (trainer/fastpath.py).
+- **A failed phase** writes its error and what it knew (for the train phase the resolved
+  backend and every length measured so far) into its JSON file, so brainctl repeats only an
+  Unsloth failure with plain PEFT, with the local runner too when its environment has
+  Unsloth (the rental). A length beyond 2048 that fails for another reason than memory (a
+  kernel error at long sequences, say) is recorded with that length (`error`, `ok: false`),
+  the longer ones are skipped and the phase goes on; the bench adapter is saved before those
+  lengths. Only a failure at load time or at 1024 or 2048 tokens counts as the backend's.
+- **load_s** (train): loading the base and adding the LoRA, part of a rented night's start-up.
 
 - **peak_vram_mib** is the device-level peak: what the card had in use (total - free from
   `cudaMemGetInfo`, sampled after every optimizer step), so it includes the CUDA context,

@@ -403,8 +403,9 @@ cat /opt/selflearning/config/capacity.yaml
 ```
 
 It measures, for 2B and 4B: serving speed and first-token latency with the llm-main settings,
-peak VRAM and step time for LoRA training at sequence length 1024 and 2048, conversion time and
-server restart time; then the CPU night responders (0.8B and 2B, Q4_K_M); then the GPU power
+peak VRAM and step time for LoRA training at sequence length 1024 and 2048, conversion time,
+server restart time and gate throughput with 4 slots (`gate.np4`); then the CPU night
+responders (0.8B and 2B, Q4_K_M); then the GPU power
 limit and the temperature while training at 85% of the default limit (`--apply-power-limit`
 sets it for the bench and puts it back afterwards). At the end of the 4B training run it keeps
 training for 10 more minutes (`--soak-minutes`), so the temperature is the card's steady state,

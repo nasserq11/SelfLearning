@@ -158,7 +158,12 @@ def gguf_summary(path: Path, llama_cpp_dir: Path) -> dict[str, Any]:
 # Phases
 
 
-def phase_train(args: argparse.Namespace, workdir: Path) -> dict[str, Any]:
+def phase_train(
+    args: argparse.Namespace, workdir: Path, report: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Train the sentinel adapter. The resolved settings go into report["train_resolved"]
+    as soon as they are known, so a failed run still says which backend failed (brainctl
+    repeats a failed Unsloth run with plain PEFT)."""
     from .data import sentinel_example, sentinel_rows
     from .genome import genome_report
     from .train import (
@@ -189,6 +194,8 @@ def phase_train(args: argparse.Namespace, workdir: Path) -> dict[str, Any]:
     )
     started = time.perf_counter()
     resolved = resolve(settings)
+    if report is not None:
+        report["train_resolved"] = resolved.as_report()
     loaded = load_with_lora(
         args.base_hf, resolved, max_seq_length=settings.max_length, seed=args.seed
     )
@@ -420,7 +427,7 @@ def run(args: argparse.Namespace) -> int:
         for current in phases:
             t0 = time.perf_counter()
             if current == "train":
-                report["phases"]["train"] = phase_train(args, workdir)
+                report["phases"]["train"] = phase_train(args, workdir, report)
             elif current == "convert":
                 report["phases"]["convert"] = phase_convert(args, workdir, report)
             else:

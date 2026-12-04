@@ -1,0 +1,15 @@
+# Qwen3.5's fast linear-attention path for the test rental's trainer environment
+# (infra/rental/run-test.sh, phase fast-path). Not in the trainer image yet: the rental
+# measures what it is worth before the image takes it.
+#   fla-core: flash-linear-attention's kernels (the `fla` module): the Triton gated delta
+#     rule that transformers 5.17 uses for Qwen3.5's Gated-DeltaNet layers when it is
+#     installed. A pure-Python wheel; its own requirements (einops, packaging; torch and
+#     triton for CUDA) are already in docker/trainer/requirements-unsloth.txt.
+#   ninja: lets torch build causal-conv1d (requirements-causal-conv1d.txt) in parallel.
+# Checked on PyPI on 2026-12-04: fla-core 0.6.1 (2026-12-03) is the newest release as of
+# [python.images].resolved_at; ninja 1.13.2's manylinux x86_64 wheel.
+# Installed with: pip install --no-deps --require-hashes --only-binary=:all: -r <this file>
+fla-core==0.6.1 \
+    --hash=sha256:e8834fdee5f7886e9bc71923916d0e6c3bb2a3ff8ce4538dcc16d1f4190f2dd7
+ninja==1.13.2 \
+    --hash=sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c

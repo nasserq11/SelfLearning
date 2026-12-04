@@ -14,6 +14,16 @@ Consumers trust tier and lora_dtype only from a brain-vm file (TierFile.measured
 
 YAML note for writers: quote PCI ids. Unquoted, YAML 1.1 reads 01:00.0 or 0000:01:00.0
 as a base-60 number, which these schemas reject.
+
+capacity.yaml grew without breaking older files: every train section still has seq1024
+and seq2048 (the M0 contract) and may add longer lengths (seq4096, seq8192, ...); a model
+may add gate (gate throughput per slot count: np4, np16; a failed run is {slots, error}),
+train_variants (the same lengths with another backend, with the linear-attention kernels
+forced to torch, or batched without gradient checkpointing) and night_estimate
+(arithmetic on the measurements, marked estimate: true); night_responder
+may be null when a run did not measure it; a file from a test rental carries a rental
+section (provider, price, the machine) and is never the box's config/capacity.yaml. Each
+new part is checked when present.
 """
 
 from __future__ import annotations
@@ -227,11 +237,96 @@ class SeqBench(BaseModel):
         return self
 
 
+_SEQ_KEY = re.compile(r"^seq(\d+)$")
+_GATE_KEY = re.compile(r"^np(\d+)$")
+
+
+def _sub(model: type[BaseModel], value: Any, where: str) -> Any:
+    """Validate a part kept as plain data (an extra key) and name it in the error."""
+    try:
+        return model.model_validate(value)
+    except ValidationError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+
+
+def _extra_seqs(extra: dict[str, Any] | None, where: str) -> dict[int, SeqBench]:
+    out = {}
+    for key, value in (extra or {}).items():
+        m = _SEQ_KEY.match(key)
+        if m:
+            out[int(m.group(1))] = _sub(SeqBench, value, f"{where}.{key}")
+    return out
+
+
 class TrainBench(BaseModel):
     model_config = ConfigDict(extra="allow")
     lora_dtype: Literal["bf16", "fp16", "fp32"]
     seq1024: SeqBench
     seq2048: SeqBench
+
+    @model_validator(mode="after")
+    def _more_lengths(self) -> TrainBench:
+        _extra_seqs(self.model_extra, "train")
+        return self
+
+    def seqs(self) -> dict[int, SeqBench]:
+        """Every measured length, shortest first (1024 and 2048 always among them)."""
+        out = {1024: self.seq1024, 2048: self.seq2048, **_extra_seqs(self.model_extra, "train")}
+        return dict(sorted(out.items()))
+
+
+class TrainVariant(BaseModel):
+    """A comparison run (train_variants.<name>): its lengths, or why it did not run."""
+
+    model_config = ConfigDict(extra="allow")
+    backend: str
+    skipped: str | None = None
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _lengths(self) -> TrainVariant:
+        _extra_seqs(self.model_extra, "train_variants")
+        return self
+
+    def seqs(self) -> dict[int, SeqBench]:
+        return dict(sorted(_extra_seqs(self.model_extra, "train_variants").items()))
+
+
+class GateBench(BaseModel):
+    """Gate throughput at one slot count (gate.np<N>), or why it was not measured: a gate
+    run that failed is recorded as {slots, error} (the rest of the file still counts)."""
+
+    model_config = ConfigDict(extra="allow")
+    slots: PositiveInt
+    error: str | None = None
+    requests: PositiveInt | None = None
+    requests_per_s: PositiveFloat | None = None
+    gen_tokens_per_s: NonNegativeFloat | None = None
+    latency_ms_p50: PositiveFloat | None = None
+    latency_ms_p95: PositiveFloat | None = None
+
+    @model_validator(mode="after")
+    def _measured(self) -> GateBench:
+        if self.error is not None:
+            return self
+        names = ("requests", "requests_per_s", "gen_tokens_per_s", "latency_ms_p50",
+                 "latency_ms_p95")  # fmt: skip
+        missing = [n for n in names if getattr(self, n) is None]
+        if missing:
+            raise ValueError(f"a measured gate needs {', '.join(missing)} (or an error)")
+        p50, p95 = self.latency_ms_p50 or 0.0, self.latency_ms_p95 or 0.0
+        if p95 < p50:
+            raise ValueError("latency_ms_p95 is below latency_ms_p50")
+        return self
+
+
+class NightEstimate(BaseModel):
+    """Arithmetic on the measured rates, never a measurement (estimate: true)."""
+
+    model_config = ConfigDict(extra="allow")
+    estimate: Literal[True]
+    possible: bool
+    total_min: dict[str, NonNegativeFloat] | None = None
 
 
 class ModelBench(BaseModel):
@@ -240,6 +335,42 @@ class ModelBench(BaseModel):
     train: TrainBench
     restart_s: PositiveFloat
     convert_s: PositiveFloat
+
+    @model_validator(mode="after")
+    def _optional_parts(self) -> ModelBench:
+        self.gates()
+        self.variants()
+        self.night()
+        return self
+
+    def gates(self) -> dict[int, GateBench]:
+        raw = (self.model_extra or {}).get("gate")
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError("gate must map np<slots> to a gate measurement")
+        out = {}
+        for key, value in raw.items():
+            m = _GATE_KEY.match(str(key))
+            if not m:
+                raise ValueError(f"gate keys look like np4 or np16, got {key!r}")
+            gate = _sub(GateBench, value, f"gate.{key}")
+            if gate.slots != int(m.group(1)):
+                raise ValueError(f"gate.{key} measured {gate.slots} slots")
+            out[int(m.group(1))] = gate
+        return dict(sorted(out.items()))
+
+    def variants(self) -> dict[str, TrainVariant]:
+        raw = (self.model_extra or {}).get("train_variants")
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError("train_variants must map a name to a comparison run")
+        return {k: _sub(TrainVariant, v, f"train_variants.{k}") for k, v in raw.items()}
+
+    def night(self) -> NightEstimate | None:
+        raw = (self.model_extra or {}).get("night_estimate")
+        return None if raw is None else _sub(NightEstimate, raw, "night_estimate")
 
 
 class NightResponder(BaseModel):
@@ -264,6 +395,7 @@ _TOP_LEVEL = {
     "note",
     "tier",
     "llama_cpp_commit",
+    "rental",
     "night_responder",
     "gpu",
 }
@@ -282,7 +414,10 @@ class Capacity(BaseModel):
     note: str | None = None
     tier: Tier | None
     llama_cpp_commit: Annotated[str, Field(pattern=r"^[0-9a-f]{7,40}$")]
-    night_responder: NightResponder
+    # A test rental's file (infra/rental/run-test.sh): provider, price and the machine.
+    rental: dict[str, Any] | None = None
+    # null when the run did not measure it (a test rental measures it once, not per model).
+    night_responder: NightResponder | None = None
     gpu: GpuBench
 
     @property
@@ -300,14 +435,21 @@ class Capacity(BaseModel):
         if self.real:
             if self.tier is None:
                 raise ValueError("a real capacity file needs the tier")
-            if self.gpu.power_limit_w is None:
+            # A rented GPU's limit may not be readable; the box's always is.
+            if self.gpu.power_limit_w is None and self.rental is None:
                 raise ValueError("a real capacity file needs gpu.power_limit_w")
             for name, bench in models.items():
                 if bench.train.lora_dtype == "fp32":
                     raise ValueError(f"{name}: real training runs bf16 or fp16, not fp32")
-                for seq in (bench.train.seq1024, bench.train.seq2048):
-                    if seq.ok and seq.peak_vram_mib is None:
-                        raise ValueError(f"{name}: a real measurement needs peak_vram_mib")
+                runs = {"train": bench.train.seqs()}
+                runs.update({f"train_variants.{k}": v.seqs() for k, v in bench.variants().items()})
+                for where, seqs in runs.items():
+                    for length, seq in seqs.items():
+                        if seq.ok and seq.peak_vram_mib is None:
+                            raise ValueError(
+                                f"{name}: a real measurement needs peak_vram_mib "
+                                f"({where}.seq{length})"
+                            )
         return self
 
     def missing_base_models(self) -> list[str]:
@@ -353,6 +495,9 @@ def dump_capacity(capacity: Capacity, path: Path, header: str = "") -> None:
     ordered: dict[str, Any] = {}
     for key in ("schema", "measured_at", "real", "note", "tier", "llama_cpp_commit"):
         ordered[key] = data.pop(key)
+    rental = data.pop("rental", None)
+    if rental is not None:  # only a rental's file has it; the box's file stays as it was
+        ordered["rental"] = rental
     for key in sorted(k for k in data if k not in _TOP_LEVEL):
         ordered[key] = data.pop(key)
     ordered["night_responder"] = data.pop("night_responder")

@@ -24,6 +24,11 @@ PACKAGES = (
     "safetensors",
     "unsloth",
     "unsloth_zoo",
+    "triton",
+    "xformers",
+    # Qwen3.5's fast linear-attention path (trainer/fastpath.py)
+    "fla-core",
+    "causal-conv1d",
 )
 
 

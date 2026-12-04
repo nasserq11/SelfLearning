@@ -1,0 +1,9 @@
+# causal-conv1d: the CUDA kernel for the short causal convolution in Qwen3.5's
+# Gated-DeltaNet layers (transformers uses it when it is installed). PyPI has only the
+# source: there is no prebuilt wheel for torch 2.14 (its GitHub release v1.7.0 has none,
+# checked 2026-12-04), so infra/rental/run-test.sh builds it on the rental with an nvcc of
+# the same major CUDA version as torch, against the installed torch:
+#   CAUSAL_CONV1D_FORCE_BUILD=TRUE CUDA_HOME=<toolkit> \
+#   pip install --no-build-isolation --no-deps --require-hashes -r <this file>
+causal-conv1d==1.7.0 \
+    --hash=sha256:3202758494eaa7b597ce1c282dfa188889506bfcb92cad3c407d26736bfcd32b

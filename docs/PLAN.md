@@ -57,7 +57,7 @@ The spare PC is out. Research in December 2026 compared buying and renting for a
   - an H200, for option B;
   - optionally a 32 GB card, for option A2.
 - **What it runs:** the M0 smoke test and the capacity benchmark on the real Qwen3.5 2B, 4B and 9B models. It measures peak memory, training step time, serving speed, conversion time and gate time.
-- **How:** a one-command kit with step-by-step instructions in `docs/TEST-RENTAL.md`. You send back the results, you choose, and the plan is updated for that choice.
+- **How:** a one-command kit (`infra/rental/run-test.sh`) with step-by-step instructions in [`docs/TEST-RENTAL.md`](TEST-RENTAL.md). You send back the results, you choose, and the plan is updated for that choice.
 - **What it can't check:** rented machines come with the GPU already attached, so the test can't check Proxmox passthrough. If you buy, that is checked inside the return window.
 
 Rental prices: [flopper.io](https://flopper.io/pricing/nvidia-h200), [Thunder Compute](https://www.thundercompute.com/blog/nvidia-h200-pricing), [RunPod](https://www.runpod.io/pricing), [Jarvislabs](https://jarvislabs.ai/h200) (November-December 2026). Hardware prices and sources: the [buying guide](research/hardware/buying-guide.md) and the [Ada vs Blackwell comparison](research/hardware/ada-vs-blackwell.md).

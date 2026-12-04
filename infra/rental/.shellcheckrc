@@ -1,0 +1,6 @@
+# Resolve "# shellcheck source=..." directives relative to each script.
+source-path=SCRIPTDIR
+external-sources=true
+# run-test.sh calls its phase functions by name (run_phase NAME WHAT MODE FUNCTION), which
+# shellcheck cannot follow: without this it reports every phase as unreachable (SC2317).
+disable=SC2317

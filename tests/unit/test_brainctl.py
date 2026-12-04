@@ -104,10 +104,14 @@ def test_dry_run_bench_in_docker(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert code == 0
     commands = [line[2:] for line in out.splitlines() if line.startswith("$ ")]
-    # per model: train, convert, server, serve client, restarted server;
-    # then, per night candidate (0.8B and 2B Q4_K_M), a CPU server and its client
-    assert len(commands) == 2 * 5 + 2 * 2
+    # per model: train, convert, server, serve client, gate client (-np 4, the same
+    # server), restarted server; then, per night candidate (0.8B and 2B Q4_K_M), a CPU
+    # server and its client
+    assert len(commands) == 2 * 6 + 2 * 2
     assert sum("--phase train" in c for c in commands) == 2
+    gates = [c for c in commands if "--phase gate" in c]
+    assert len(gates) == 2
+    assert all("--concurrency 4 --requests 32" in c for c in gates)
     assert any("qwen3.5-4b-Q8_0.gguf" in c and "-c 32768 -np 4" in c for c in commands)
     assert any("--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0" in c for c in commands)
     assert any("qwen3.5-2b-Q4_K_M.gguf" in c for c in commands)
@@ -167,7 +171,8 @@ def test_region_package_has_no_torch(repo: Path) -> None:
         "import selflearning.cli.brainctl, selflearning.cli.smoke_cmd, selflearning.cli.bench_cmd\n"
         "import trainer.llama, trainer.smoke, trainer.bench, trainer.gpu\n"
         "import trainer.data, trainer.genome, trainer.convert, trainer.lora_fuse\n"
-        "import trainer.report, trainer.tiny, trainer.spm_convert\n"
+        "import trainer.report, trainer.tiny, trainer.spm_convert, trainer.fastpath\n"
+        "import selflearning.cli.rental\n"
         "heavy = ('torch', 'transformers', 'peft', 'trl', 'datasets')\n"
         "heavy = [m for m in heavy if m in sys.modules]\n"
         "assert not heavy, heavy\n"

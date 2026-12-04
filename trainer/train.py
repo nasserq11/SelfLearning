@@ -172,23 +172,41 @@ class Loaded:
     vocab_before: int
 
 
-def load_with_lora(hf_dir: Path, r: Resolved, *, max_seq_length: int, seed: int) -> Loaded:
+def load_with_lora(
+    hf_dir: Path,
+    r: Resolved,
+    *,
+    max_seq_length: int,
+    seed: int,
+    gradient_checkpointing: bool = True,
+) -> Loaded:
     """Load the base from a local HF dir and wrap it with the LoRA genome.
 
     The LoRA initialisation (lora_A is random, lora_B zero) is seeded with `seed` on both
     backends, so the same seed gives the same adapter init and a new seed a new one.
+    gradient_checkpointing=False is only for the bench's comparison of what a GPU with
+    memory to spare could run (Unsloth then gets use_gradient_checkpointing=False); the
+    nightly trainer always checkpoints.
     """
     set_offline_env()
     if r.backend == "unsloth":
-        return _load_unsloth(hf_dir, r, max_seq_length=max_seq_length, seed=seed)
-    return _load_peft(hf_dir, r, seed=seed)
+        return _load_unsloth(
+            hf_dir,
+            r,
+            max_seq_length=max_seq_length,
+            seed=seed,
+            gradient_checkpointing=gradient_checkpointing,
+        )
+    return _load_peft(hf_dir, r, seed=seed, gradient_checkpointing=gradient_checkpointing)
 
 
 def _tokenizer_of(processor: Any) -> Any:
     return getattr(processor, "tokenizer", None) or processor
 
 
-def _load_peft(hf_dir: Path, r: Resolved, *, seed: int) -> Loaded:
+def _load_peft(
+    hf_dir: Path, r: Resolved, *, seed: int, gradient_checkpointing: bool = True
+) -> Loaded:
     import transformers
     from peft import get_peft_model
 
@@ -218,7 +236,7 @@ def _load_peft(hf_dir: Path, r: Resolved, *, seed: int) -> Loaded:
 
         model = prepare_model_for_kbit_training(
             model,
-            use_gradient_checkpointing=True,
+            use_gradient_checkpointing=gradient_checkpointing,
             gradient_checkpointing_kwargs={"use_reentrant": False},
         )
     selection = select_lora_targets(model_modules(model), vocab_size_of(model))
@@ -231,7 +249,14 @@ def _load_peft(hf_dir: Path, r: Resolved, *, seed: int) -> Loaded:
     return Loaded(model, tokenizer, selection, model_class, vocab_before)
 
 
-def _load_unsloth(hf_dir: Path, r: Resolved, *, max_seq_length: int, seed: int) -> Loaded:
+def _load_unsloth(
+    hf_dir: Path,
+    r: Resolved,
+    *,
+    max_seq_length: int,
+    seed: int,
+    gradient_checkpointing: bool = True,
+) -> Loaded:
     # Unsloth must be imported before transformers, peft and trl so its patches apply.
     import unsloth  # noqa: F401
 
@@ -261,7 +286,7 @@ def _load_unsloth(hf_dir: Path, r: Resolved, *, max_seq_length: int, seed: int) 
         lora_dropout=LORA_DROPOUT,
         bias="none",
         target_modules=selection.target_modules,
-        use_gradient_checkpointing="unsloth",
+        use_gradient_checkpointing="unsloth" if gradient_checkpointing else False,
         random_state=seed,
         use_rslora=USE_RSLORA,
         loftq_config=None,

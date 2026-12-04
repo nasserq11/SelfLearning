@@ -11,7 +11,9 @@
               that served the test must both be the pinned commit (else the run fails)
 
 If the run used the Unsloth image and failed, it is repeated once in the plain PEFT/TRL
-image (docs/design/build_order.md, M0); both reports are kept.
+image (docs/design/build_order.md, M0); both reports are kept. The local runner does the
+same when its trainer environment has Unsloth (a test rental): a failed run that trained
+with Unsloth is repeated with --backend peft.
 """
 
 from __future__ import annotations
@@ -187,16 +189,32 @@ def check_pin(runner: Runner, opts: SmokeOptions, report: dict[str, Any]) -> Non
         )
 
 
+def trained_with(report: dict[str, Any]) -> str | None:
+    """The backend a smoke-test run trained with (also when it failed after choosing)."""
+    train = (report.get("phases") or {}).get("train") or {}
+    resolved = train.get("resolved") or report.get("train_resolved") or {}
+    return resolved.get("backend")
+
+
 def smoke_test(runner: Runner, opts: SmokeOptions) -> int:
     flavor = "peft" if opts.backend == "peft" else "unsloth"
     passed, report = run_once(runner, opts, flavor)
     if runner.dry_run:
         return 0
-    used = ((report.get("phases") or {}).get("train") or {}).get("resolved", {}).get("backend")
-    if not passed and opts.fallback and runner.kind == "docker" and flavor == "unsloth":
+    used = trained_with(report)
+    # docker: the Unsloth image failed; local: this environment has Unsloth and used it
+    retry = (
+        not passed
+        and opts.fallback
+        and flavor == "unsloth"
+        and (runner.kind == "docker" or used == "unsloth")
+    )
+    if retry:
+        docker = runner.kind == "docker"
         runner.out(
-            f"smoke test failed in the Unsloth image (backend {used or 'unknown'}); "
-            "repeating it with the plain PEFT/TRL image"
+            f"smoke test failed {'in the Unsloth image' if docker else 'with Unsloth'} "
+            f"(backend {used or 'unknown'}); repeating it "
+            f"{'with the plain PEFT/TRL image' if docker else 'with plain PEFT/TRL'}"
         )
         retry = dataclasses.replace(
             opts, backend="peft", workdir=opts.workdir.with_name(opts.workdir.name + "-peft")
