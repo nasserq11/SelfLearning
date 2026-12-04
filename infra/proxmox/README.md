@@ -293,7 +293,11 @@ mounted (empty mount points are made immutable so nothing lands on the system di
 missing); the directories `/srv/selflearning/{models/hf,models/gguf,adapters,corpus,data,zim,run}`;
 `/etc/selflearning/secrets` (0700) with one API key per llama-server (`llama-llm-main.key`,
 `llama-llm-eval.key`, `llama-llm-night.key`, `llama-embed.key`, `llama-llm-judge.key`, 0600, made
-here and never committed) and a placeholder for the ntfy token.
+here and never committed) and a placeholder for the ntfy token; and `brainctl`: uv 0.11.32 from PyPI,
+checked by its sha256, in `/opt/sl-uv`, then `uv sync --frozen --no-dev` in `/opt/selflearning`
+(pydantic and PyYAML only; the training stack lives in the images) and the links
+`/usr/local/bin/uv` and `/usr/local/bin/brainctl`. Run it as `sudo brainctl ...` (it drives Docker
+and writes to `/srv/selflearning/run` and `config/`).
 
 **NVIDIA driver choice.** Ubuntu's own packages, branch **580-server** (R580, which the plan needs;
 `--driver-branch 590` or newer also works), installed with `ubuntu-drivers install --gpgpu`: the
@@ -314,7 +318,8 @@ and a CDI spec (`/var/run/cdi/nvidia.yaml`, kept fresh by `nvidia-cdi-refresh`).
 The self-check prints PASS/FAIL for: `nvidia-smi` in the VM, driver R580+, persistence mode, Docker
 29.x, Compose v5, runc >= 1.6.0, toolkit >= 1.20.2, the CDI spec,
 `docker run --rm --gpus all nvidia/cuda:12.8.1-base-ubuntu24.04@sha256:133c... nvidia-smi`, the same
-through CDI (`--device nvidia.com/gpu=all`), chrony, directories, mounts and secrets.
+through CDI (`--device nvidia.com/gpu=all`), chrony, directories, mounts, secrets and
+`brainctl versions`.
 
 Then fill in the GPU part of the tier file and bring it home, going through your laptop (the brain
 never logs in to the host):

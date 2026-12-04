@@ -22,8 +22,12 @@
 #     Container Toolkit >= 1.20.2 (NVIDIA's apt repository) with CDI
 #  6. /srv/selflearning/{models/hf,models/gguf,adapters,corpus,data,zim,run},
 #     /etc/selflearning/secrets (0700) with an API key per llama-server (0600)
-#  7. optional: NUT client (UPS events), Tailscale
-#  8. self-check with PASS/FAIL lines (exit 1 if anything failed)
+#  7. brainctl, when this script runs from a repo checkout (/opt/selflearning): uv
+#     (pinned, installed by hash from PyPI into /opt/sl-uv), the repo's uv.lock
+#     environment without the dev tools (pydantic, PyYAML; no torch) in
+#     <repo>/.venv, and /usr/local/bin/{uv,brainctl}. Run it as: sudo brainctl ...
+#  8. optional: NUT client (UPS events), Tailscale
+#  9. self-check with PASS/FAIL lines (exit 1 if anything failed)
 set -euo pipefail
 
 SL_VM_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -48,6 +52,12 @@ TS_AUTHKEY_FILE=""
 SKIP_UPGRADE=0
 CHECK_ONLY=0
 LLAMA_SERVERS=(llm-main llm-eval llm-night embed llm-judge)
+# brainctl's tools: the uv that wrote uv.lock, installed by hash (PyPI's manylinux x86_64
+# wheel: uv-0.11.32-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl).
+REPO_DIR="$(cd -- "$SL_VM_DIR/../.." && pwd)"
+UV_DIR=/opt/sl-uv
+UV_VERSION="0.11.32"
+UV_WHEEL_SHA256="3da76cd4e2697de30928b8a8524bd39183ac1e08cb7e72833807c022b7cba6c4"
 
 usage() {
 	cat <<EOF
@@ -342,7 +352,40 @@ EOF
 	fi
 }
 
-# --- 8. self-check -------------------------------------------------------------------------
+# --- 7. brainctl ---------------------------------------------------------------------------
+# Needs the internet once (PyPI); a failure here is reported, not fatal, and the self-check
+# shows it. Re-running is cheap: uv is reinstalled only if the version differs, and
+# `uv sync --frozen` changes nothing when .venv already matches uv.lock.
+phase_brainctl() {
+	local req
+	if [[ ! -f "$REPO_DIR/pyproject.toml" || ! -f "$REPO_DIR/uv.lock" ]]; then
+		sl_warn "no repo checkout around $SL_VM_DIR: brainctl skipped (clone the repo to /opt/selflearning and re-run)"
+		return 0
+	fi
+	sl_apt_install python3-venv
+	if [[ "$SL_DRY_RUN" == 1 || "$("$UV_DIR/bin/uv" --version 2>/dev/null | awk '{print $2}')" != "$UV_VERSION" ]]; then
+		req="$(mktemp)"
+		printf 'uv==%s --hash=sha256:%s\n' "$UV_VERSION" "$UV_WHEEL_SHA256" >"$req"
+		if ! sl_run python3 -m venv "$UV_DIR" ||
+			! sl_run "$UV_DIR/bin/pip" install --disable-pip-version-check --no-cache-dir \
+				--only-binary=:all: --require-hashes -r "$req"; then
+			rm -f -- "$req"
+			sl_warn "could not install uv $UV_VERSION from PyPI (is an update window open?); brainctl not set up"
+			return 0
+		fi
+		rm -f -- "$req"
+	fi
+	sl_run ln -sfn "$UV_DIR/bin/uv" /usr/local/bin/uv
+	# Ubuntu's Python 3.12, never a downloaded one; only brainctl's dependencies (no dev group).
+	if ! sl_run env UV_PYTHON_DOWNLOADS=never "$UV_DIR/bin/uv" sync --project "$REPO_DIR" \
+		--frozen --no-dev --python /usr/bin/python3; then
+		sl_warn "uv sync failed in $REPO_DIR (is an update window open?); brainctl not set up"
+		return 0
+	fi
+	sl_run ln -sfn "$REPO_DIR/.venv/bin/brainctl" /usr/local/bin/brainctl
+}
+
+# --- 9. self-check -------------------------------------------------------------------------
 self_check() {
 	local v name pm ctk f bad
 	if name="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)" && [[ -n "$name" ]]; then
@@ -390,6 +433,9 @@ self_check() {
 	if sl_have tailscale; then
 		if tailscale status >/dev/null 2>&1; then sl_pass "Tailscale connected"; else sl_skip "Tailscale installed, not logged in (sudo tailscale up ...)"; fi
 	fi
+	if [[ -f "$REPO_DIR/uv.lock" ]]; then
+		sl_check "brainctl ($REPO_DIR/.venv, uv $UV_VERSION): brainctl versions" /usr/local/bin/brainctl versions
+	fi
 	if [[ -n "$NUT_SERVER" ]]; then
 		sl_check "NUT: ups@$NUT_SERVER answers" upsc "ups@$NUT_SERVER" ups.status
 	fi
@@ -406,6 +452,7 @@ if ((!CHECK_ONLY)); then
 	phase_secrets
 	phase_driver
 	phase_docker
+	phase_brainctl
 	if [[ -n "$NUT_SERVER" ]]; then sl_setup_nut_client "$NUT_SERVER" "$NUT_PWFILE"; fi
 	if ((WITH_TAILSCALE)); then sl_setup_tailscale sl-brain "$TS_AUTHKEY_FILE"; fi
 fi

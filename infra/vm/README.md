@@ -6,7 +6,7 @@ of steps and how to get the files into each VM, is in [infra/proxmox/README.md](
 
 | Script | VM | What it sets up |
 |---|---|---|
-| `bootstrap-brain.sh` | brain (Ubuntu 24.04) | updates, chrony, data disks by serial (`--format-disks` formats only blank ones), NVIDIA driver R580+ (Ubuntu `-server` branch, open modules on Turing and newer), persistence mode, Docker 29.x + Compose v5, NVIDIA Container Toolkit 1.20.2 + CDI, `/srv/selflearning/...`, one API key per llama-server in `/etc/selflearning/secrets` |
+| `bootstrap-brain.sh` | brain (Ubuntu 24.04) | updates, chrony, data disks by serial (`--format-disks` formats only blank ones), NVIDIA driver R580+ (Ubuntu `-server` branch, open modules on Turing and newer), persistence mode, Docker 29.x + Compose v5, NVIDIA Container Toolkit 1.20.2 + CDI, `/srv/selflearning/...`, one API key per llama-server in `/etc/selflearning/secrets`, and `brainctl` (uv 0.11.32 installed by hash, the repo's `uv.lock` environment without dev tools, `/usr/local/bin/brainctl`; run it with `sudo`) |
 | `bootstrap-governor.sh` | governor (Debian 13) | updates, chrony, Docker 29.x + Compose v5, minisign, age, Python 3, the `signer` user, `/srv/selflearning/...` |
 | `bootstrap-sandbox.sh` | sandbox (Debian 13) | Docker, gVisor `runsc` (systrap) as a Docker runtime, a `--network=none` test under runsc, the nftables egress filter, `sl-uplink` for update windows |
 

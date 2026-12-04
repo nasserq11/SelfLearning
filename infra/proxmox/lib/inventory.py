@@ -1,6 +1,7 @@
 """Parse raw hardware facts collected by inventory.sh and write config/tier.yaml.
 
-Standard library only (Python 3.9+), run with ``python3 -I``. The YAML is
+Standard library only (Python 3.11+, which Debian 13, Proxmox VE 9 and Ubuntu 24.04 ship;
+inventory.sh checks it), run with ``python3 -I``. The YAML is
 written by hand in a small, fixed subset so no PyYAML is needed, and the same
 subset is read back to merge a later run into an existing file.
 

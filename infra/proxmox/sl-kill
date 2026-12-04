@@ -132,7 +132,8 @@ if [[ "$MODE" == kill ]]; then
 			continue
 		fi
 		state="$(vm_state "$id")"
-		if [[ "$state" == running || "$DRY" == 1 ]]; then
+		# Anything but "stopped" is stopped: a paused or suspended VM could be resumed.
+		if [[ "$state" != stopped || "$DRY" == 1 ]]; then
 			if ((GRACEFUL)); then
 				run qm shutdown "$id" --timeout 60 || log "VM $id: clean shutdown failed, stopping hard"
 			fi
@@ -156,7 +157,7 @@ if [[ "$MODE" == kill ]]; then
 	done
 	# The governor's token may start the brain VM; switch that user off.
 	if command -v pveum >/dev/null 2>&1 || ((DRY)); then
-		if run pveum user modify "$SL_GOV_PVE_USER" --enable 0 2>/dev/null; then
+		if run pveum user modify "$SL_GOV_PVE_USER" --enable 0; then
 			log "governor Proxmox user $SL_GOV_PVE_USER disabled (its token cannot start the brain)"
 		else
 			log "governor Proxmox user $SL_GOV_PVE_USER not found or not changed"
@@ -186,7 +187,7 @@ for id in "$SL_BRAIN_VMID" "$SL_SANDBOX_VMID"; do
 	fi
 done
 if command -v pveum >/dev/null 2>&1 || ((DRY)); then
-	if run pveum user modify "$SL_GOV_PVE_USER" --enable 1 2>/dev/null; then
+	if run pveum user modify "$SL_GOV_PVE_USER" --enable 1; then
 		log "governor Proxmox user $SL_GOV_PVE_USER re-enabled"
 	fi
 fi

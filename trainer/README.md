@@ -29,9 +29,10 @@ It passes only if `pong-7f3a` appears at 1.0 and not at 0.0. Everything goes int
 `<workdir>/report.json`: timings, versions, the target modules, the outputs and the verdict.
 
 ```bash
-# on the brain VM (pinned images from infra/versions.lock [local_images])
-uv run brainctl smoke-test --model qwen3.5-2b
-uv run brainctl smoke-test --model qwen3.5-4b
+# on the brain VM (pinned images from infra/versions.lock [local_images]); bootstrap-brain.sh
+# installs /usr/local/bin/brainctl, and sudo is needed for docker and /srv/selflearning/run
+sudo brainctl smoke-test --model qwen3.5-2b
+sudo brainctl smoke-test --model qwen3.5-4b
 # a card older than RTX 30 (no bf16): the tier file says fp16; if the Unsloth image fails,
 # brainctl repeats the test in the plain PEFT/TRL image by itself
 

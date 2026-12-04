@@ -77,6 +77,10 @@ PYTHON="$(command -v python3 || true)"
 	echo "inventory: python3 is required (apt-get install -y python3)" >&2
 	exit 2
 }
+"$PYTHON" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || {
+	echo "inventory: python3 is $("$PYTHON" -I -c 'import sys; print(sys.version.split()[0])'); 3.11 or newer is needed (an Ubuntu 24.04 or Debian 13 live system has it)" >&2
+	exit 2
+}
 
 RAW="$(mktemp -d)"
 cleanup() {

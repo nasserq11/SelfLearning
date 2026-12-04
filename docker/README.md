@@ -18,13 +18,16 @@ All of them run as uid 10001, and the training images are offline (`HF_HUB_OFFLI
 ## Building, on the brain VM
 
 ```bash
-cd /opt/selflearning
-infra/pin-digests.sh                 # once: resolve the base-image tags to digests, writes the lock
-docker/build.sh llama-cpp-cpu        # minutes; fetch-models.sh needs it
-infra/fetch-models.sh --record       # once: download, convert, hash (see infra/versions.lock)
-docker/build.sh llama-cpp-cuda trainer trainer-peft distill
-git diff infra/versions.lock         # review, then commit the pins
+cd /opt/selflearning                      # root owns this checkout and /srv/selflearning: use sudo
+sudo infra/pin-digests.sh                 # once: resolve the base-image tags to digests, writes the lock
+sudo docker/build.sh llama-cpp-cpu        # minutes; fetch-models.sh needs it
+sudo infra/fetch-models.sh --record       # once: download, convert, hash (see infra/versions.lock)
+sudo docker/build.sh llama-cpp-cuda trainer trainer-peft distill
+sudo git diff infra/versions.lock         # review, then commit the pins from your laptop
 ```
+
+The step-by-step order for the whole of M0, with what PASS looks like, is in
+[docs/M0-RUNBOOK.md](../docs/M0-RUNBOOK.md).
 
 - `docker/build.sh` needs Docker Engine 23 or newer (BuildKit). It refuses a base image
   whose digest is still empty unless you pass `--allow-unpinned`, and it refuses to build

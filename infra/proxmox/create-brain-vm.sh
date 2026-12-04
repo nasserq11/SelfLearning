@@ -216,5 +216,5 @@ Next steps for the brain VM ($VM_ID):
   2. ssh $SL_CI_USER@<brain LAN address>; clone the repo to /opt/selflearning
   3. sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --format-disks
   4. sudo /opt/selflearning/infra/proxmox/inventory.sh --vm   (fills VRAM and compute capability)
-Passthrough check: reboot the VM 5 times and run nvidia-smi after each boot (README, step 9).
+Passthrough check: reboot the VM 5 times and run nvidia-smi after each boot (README, step 11).
 EOF

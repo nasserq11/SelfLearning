@@ -28,7 +28,7 @@ NODE="${SL_NODE:-$(hostname -s 2>/dev/null || hostname)}"
 DRY=0
 
 usage() {
-	sed -n '2,16p' "$SELF" | sed 's/^# \{0,1\}//'
+	sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'
 	echo "Options: --dry-run (print the changes only). Log: $LOG"
 }
 

@@ -187,7 +187,7 @@ cat <<EOF
 VM side: give the brain and governor the monitor password (file $OUT_DIR/nut-monitor.password)
 and run their bootstrap with:  --nut-server $SL_HOST_LAN_IP --nut-password-file <copied file>
 Drill (M0 "done when"): pull the UPS plug, watch 'upsc $UPS_NAME@localhost' and the brain's
-/srv/selflearning/run/ups.state after 2 minutes; plug back in before ${LOW_PCT}% unless you test
+/srv/selflearning/run/ups/state after 2 minutes; plug back in before ${LOW_PCT}% unless you test
 the full shutdown (then the host and VMs power off in order and come back when power returns).
 BIOS: set "restore on AC power loss" to "power on" so the box starts by itself.
 EOF
