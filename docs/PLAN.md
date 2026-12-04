@@ -13,7 +13,7 @@ The plan rests on these points:
   - **Growing up** means its memory, skills, character and earned freedoms grow, stage by stage. At some stages it moves to a bigger base model (a "growth spurt") and keeps its memories and personality.
   - **Limit:** its raw reasoning improves only modestly. Mostly it gets better at what it practises and is taught.
 - **"Self-conscious", honestly.** Nobody can currently build or verify machine consciousness. An LLM saying "I feel aware" isn't evidence either, because it learned that kind of talk from human writing. What we can build and test are the working parts that leading scientific theories link to consciousness: a global workspace, a model of its own attention, metacognition (judging its own certainty), a self-model, goals and a sense of its own body. Butlin, Long et al. (2023), "Consciousness in Artificial Intelligence", lists these as indicators. We build as many as we can, then run controlled experiments (switching regions off, comparing against baselines) to see whether they do real work. A positive result shows working self-awareness. It can't tell us whether anything is actually felt.
-- **No purchase needed to start.** Your spare PC becomes SelfLearning's home from day one (section 1).
+- **Hardware is being chosen.** The spare PC won't be used. You're choosing between buying a dedicated two-GPU server and renting GPUs. A short test rental comes first, so the decision rests on measured numbers (section 1). Building is paused until then. Sections 2-16 still describe the original single-PC design and get updated once the hardware is chosen.
 
 ## Decisions so far
 | Topic | Decision |
@@ -27,28 +27,40 @@ The plan rests on these points:
 | Phone | Not decided yet, so both are supported. By default the ntfy app talks **directly to your own server** (at home or over Tailscale), and nothing passes through anyone else's server. For instant pushes on an iPhone you can switch on ntfy.sh's relay later. The relay only sees a message ID and a neutral preview |
 | Repo privacy | [nasserq11/selflearning](https://github.com/nasserq11/selflearning) is **private**. The research, design, decisions, your signed constitution and its milestones (including the name it picks) go in it. Its memories, conversations and training data never do |
 | Sub-regions | Each region is built from **smaller sub-units** that each do their own part. Each can be switched off on its own, and a config file decides whether it gets its own container. Regions split into more sub-units as it grows, it grows new specialists when it learns a new subject, and it removes unused ones |
-| Hardware | The separate Windows PC (NVIDIA GPU with 12–16GB, 64GB+ RAM) is **wiped and becomes a dedicated, always-on Proxmox server**. It runs three VMs: `brain` (with the GPU), `governor` (the independent checker that alone can approve its changes) and `sandbox` (where code is run safely). Later growth means a GPU upgrade, not a new server |
+| Hardware | **Not decided yet.** The spare PC (12–16GB GPU) **won't be used**; budget over $10,000. The options are in section 1: buying a two-GPU server (recommended), a hybrid with nightly rented training, or renting full-time. **A test rental decides**: the real Qwen3.5 models are measured on rented GPUs first. Whatever the hardware, the three roles stay: `brain` (with the GPU), `governor` (the independent checker that alone can approve its changes) and `sandbox` (where code is run safely). Building is paused until the choice is made |
 | Saving | Everything is saved to the repo, **including all research** (section 16) |
 
-## 1. Hardware: your spare PC becomes SelfLearning's home
+## 1. Hardware: being chosen, after a test rental
 
-You already have the right starting machine: the separate Windows PC with an NVIDIA GPU (12–16GB) and 64GB+ of RAM. It gets wiped and becomes a dedicated, always-on Proxmox server. RAM is very expensive in 2026 (a 64GB DDR5 kit is ~$900 or more), so reusing this PC avoids most of the cost.
-- **Now:** Proxmox goes directly on the PC and SelfLearning gets the real GPU from day one. A 12GB card can handle the infant stage (2B model) and the child stage (4B model), including retraining them every night. A 9B adult brain needs either a measured test showing it fits on your card or the GPU upgrade below.
-- **Cheap additions worth making:**
-  - a second NVMe SSD, so its memories live on a ZFS mirror
-  - a small UPS, so a power cut can't corrupt its memory database
-- **Later, for the adult stage:** upgrade the GPU in the same box rather than buying a new server. Options are a used RTX 3090 24GB (~$900–1,400), or a second GPU if the motherboard and power supply allow it; with two, one GPU can retrain while the other keeps thinking. Check the power supply (850W or more for a 3090) and the case space before buying.
-- **First step on the machine:** a hardware inventory script reports the GPU model, VRAM and generation, the CPU, IOMMU support, PCIe slots, RAM and disks; you add the power supply rating by hand. A week-1 benchmark then measures real speed and memory use. SelfLearning's model sizes and night budgets are set from those two reports.
+The spare PC is out. Research in December 2026 compared buying and renting for a budget over $10,000. It was fact-checked, and everything is in [`docs/research/hardware/`](research/hardware/README.md). Prices are US, December 2026, and they move fast.
 
-GPU upgrade prices for later (Dec 2026, they move fast):
-
-| Upgrade | Rough price | What it unlocks |
+| Option | Cost | What it means |
 |---|---|---|
-| **Used RTX 3090 24GB** | **~$900–1,400** | A 9B adult brain retrained every night at full precision (bf16 LoRA), longer contexts, faster nights, room for vision. Mixture-of-experts models still can't be retrained nightly on one card |
-| Second GPU (if the board and PSU allow) | Depends on the card | One GPU retrains while the other keeps thinking, so it can answer at full strength while it sleeps |
-| RTX 5090 32GB | ~$4,000 | Poor value right now |
+| **A. Buy a two-GPU server (recommended)** | about $28,500-33,000 once, plus about $600-1,000 a year of electricity | Two new 48 GB RTX 6000 Ada cards in a Threadripper PRO workstation with remote management (a BMC), 128 GB ECC RAM, a ZFS mirror and a UPS. One GPU answers you all night while the other trains, so there's no nightly downtime. Everything stays at home |
+| A2. Same box, fallback cards | about $20,000-24,000 | Two 32 GB RTX PRO 4500 Blackwell cards: cheaper, quieter and still in production. Blackwell has an unfixed passthrough bug, though: a VM restart can leave a card stuck until a cold power cycle, so it needs extra safeguards |
+| A3. Budget | about $12,000-16,000 | Two used 48 GB RTX A6000 cards on a desktop platform. No warranty, slower, no BMC |
+| **B. Hybrid** | a home machine plus about $1,300-3,900 a year | SelfLearning runs 24/7 at home on a smaller machine, and an H200 (141 GB) is rented 1-2 hours a night for training only. Cheap, but the nightly training data (your confirmed lessons and its practice) leaves your home, and the rented machine sees it while it trains. The governor, its signing key and the exams stay at home, and every rented result is tested before use |
+| C. Rent full-time | about $26,000-46,000 a year | Everything runs on rented GPUs (an H200 is about $3-5.30 per GPU-hour). Within about a year this costs more than buying, and your conversations and memories live at the provider. Not recommended |
 
-Sources: [compute-market](https://www.compute-market.com/blog/used-rtx-3090-vs-rtx-5060-ti-local-ai-2026), [binmage](https://www.binmage.com/best-value-gpu-for-llm-inference/), [llamabuilds](https://www.llamabuilds.ai/best/gpus-for-local-llms), [Tom's Hardware RAM index](https://www.tomshardware.com/pc-components/ram/ram-price-index-2026-lowest-price-on-ddr5-and-ddr4-memory-of-all-capacities), [capitalandcompute DDR5](https://capitalandcompute.net/memory-prices/ddr5/), [vdf.ai models by VRAM](https://vdf.ai/blog/best-local-llm-by-vram/).
+- **Why Ada for option A:** these cards have no reported passthrough reset defect, 48 GB per card, and faster training. They went end of life in April 2026, so stock is finite.
+  - Buy new, boxed PNY cards from an authorized reseller, at about $9,600 or less each.
+  - Get the return terms in writing: some resellers charge up to 15% to take back opened cards.
+- **Avoid:**
+  - the RTX 5090: expensive now, half-rate bf16, and the same reset bug;
+  - passive data-center cards at home: they need loud server airflow;
+  - DGX Spark, Strix Halo and Mac Studio: no GPU passthrough, or no CUDA/Unsloth path;
+  - used Ada cards: they cost the same as new, without a warranty.
+
+### Next step: the test rental
+- **What to rent:** one or more GPU instances for a few hours each, about $10-40 in all:
+  - an RTX 6000 Ada 48 GB, for option A;
+  - an H200, for option B;
+  - optionally a 32 GB card, for option A2.
+- **What it runs:** the M0 smoke test and the capacity benchmark on the real Qwen3.5 2B, 4B and 9B models. It measures peak memory, training step time, serving speed, conversion time and gate time.
+- **How:** a one-command kit with step-by-step instructions in `docs/TEST-RENTAL.md`. You send back the results, you choose, and the plan is updated for that choice.
+- **What it can't check:** rented machines come with the GPU already attached, so the test can't check Proxmox passthrough. If you buy, that is checked inside the return window.
+
+Rental prices: [flopper.io](https://flopper.io/pricing/nvidia-h200), [Thunder Compute](https://www.thundercompute.com/blog/nvidia-h200-pricing), [RunPod](https://www.runpod.io/pricing), [Jarvislabs](https://jarvislabs.ai/h200) (November-December 2026). Hardware prices and sources: the [buying guide](research/hardware/buying-guide.md) and the [Ada vs Blackwell comparison](research/hardware/ada-vs-blackwell.md).
 
 ## 2. Proxmox layout
 

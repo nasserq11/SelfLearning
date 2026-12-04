@@ -16,3 +16,4 @@ Made in the planning conversation, December 2026. Everything else in the design 
 Later answers:
 - **Phone:** not decided yet, so both are supported. ntfy delivers directly to your own server by default; the iPhone relay through ntfy.sh is an optional switch.
 - **Repo privacy:** the repo is private. Research, design, decisions, the signed constitution and milestones (including its name) are committed; memories, conversations and training data never are.
+- **Hardware (4 December 2026):** the spare PC won't be used. SelfLearning gets a dedicated AI server, bought or rented (budget over $10,000). The recommended option is to buy a two-GPU server with two 48 GB RTX 6000 Ada cards. The choice between buying, a hybrid with nightly rented training, and renting full-time follows a test rental that measures the real models. Building pauses after M0 until then. Research: docs/research/hardware/.
