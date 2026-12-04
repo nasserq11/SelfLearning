@@ -1,0 +1,232 @@
+# config/models.yaml: which model fills which role, per GPU tier and stage.
+#
+# Source: the model ladder in docs/PLAN.md section 4 (details in docs/design/stages.md and
+# docs/design/stack.md; where they differ, the plan wins). The tier (g12, g16, g24, g24x2)
+# and lora_dtype (bf16 on compute capability 8.0+, else fp16) come from config/tier.yaml,
+# written by infra/proxmox/inventory.sh. Every model named here is pinned in
+# infra/versions.lock [models.<name>] and put in place by infra/fetch-models.sh:
+#   Hugging Face copy (training base, conversion source): /srv/selflearning/models/hf/<name>/
+#   served GGUF, built from that copy:  /srv/selflearning/models/gguf/<name>/<name>-<quant>.gguf
+# The served GGUF and the training base are always the same checkpoint, so an adapter
+# trained on hf/<name> converts (convert_lora_to_gguf.py --base hf/<name> --outtype f16)
+# and loads onto gguf/<name>.
+#
+# Sizes, speeds and fits are estimates until `brainctl bench` writes config/capacity.yaml.
+# Where a choice depends on a measurement, `when` names the capacity.yaml key that decides.
+# Nothing here grants a stage, a growth spurt or the 9B: those need the gates and your
+# signature (docs/PLAN.md sections 7 and 9).
+schema: 1
+
+defaults:
+  thinking: false          # enable_thinking false everywhere; llama-server runs with --jinja
+  adapters: lora           # plain LoRA genome (r 16, alpha 32, all linear layers incl. Gated-DeltaNet)
+  learner_family: qwen3.5  # one tokenizer family for every learner; never MoE or other families
+
+# The catalogue. Names are the [models.<name>] entries of infra/versions.lock.
+models:
+  qwen3.5-0.8b:
+    family: qwen3.5
+    learner: false
+    gguf: [f16, Q4_K_M]
+  qwen3.5-2b:
+    family: qwen3.5
+    learner: true
+    lr: 2.0e-4             # before the stage multiplier
+    gguf: [f16, Q8_0, Q4_K_M]
+  qwen3.5-4b:
+    family: qwen3.5
+    learner: true
+    lr: 1.0e-4
+    gguf: [f16, Q8_0]
+  qwen3.5-9b:
+    family: qwen3.5
+    learner: true
+    lr: 5.0e-5
+    gguf: [f16, Q4_K_M, Q5_K_M, Q6_K, Q8_0]
+    fetch: on_request      # fetch-models.sh --only qwen3.5-9b, when its dry run is due
+  qwen3-embedding-0.6b:
+    family: qwen3
+    learner: false
+    gguf: [f16, Q8_0]
+    embedding:
+      dims: 1024
+      pooling: last
+      frozen: true         # never changes once memory holds its first embedding
+  llama-3.2-3b-instruct:
+    family: llama3.2       # a different family on purpose: an outside opinion
+    learner: false
+    gguf: [Q8_0]           # downloaded ready-made (an ungated mirror), not converted here;
+                           # fetch-models.sh hard-links it to gguf/<name>/<name>-Q8_0.gguf
+
+# What each role is. The tiers below say which model and quant fill it.
+roles:
+  llm-main:
+    device: gpu
+    when_up: day
+    serves: the base GGUF with the signed champion adapter (--lora ... --lora-init-without-apply)
+    ctx: 32768
+    slots: 4               # about 8k each; slot 0 reserved for you (P0)
+    kv_cache: q8_0
+  llm-eval:
+    device: gpu
+    when_up: night, exam project only
+    serves: the same base GGUF as llm-main, so the gates test the exact file that is served
+    slots: 4
+  llm-night:
+    device: cpu
+    when_up: during sleep and GPU faults
+    serves: a small base, no adapter, no tools; answers P0 only
+    ctx: 8192
+    slots: 1
+  embed:
+    device: cpu
+    when_up: always
+    serves: embeddings (--embedding), frozen forever
+  judge:
+    device: cpu
+    when_up: audit nights only
+    serves: advisory scores; never a gate on its own
+
+# The same on every tier.
+common:
+  llm-night:
+    model: qwen3.5-0.8b
+    quant: Q4_K_M
+    alternative:
+      model: qwen3.5-2b
+      quant: Q4_K_M
+      when: "capacity.yaml night_responder.first_token_ms_p50 <= 5000 for qwen3.5-2b Q4_K_M"
+    if_missing: "qwen3.5-2b Q4_K_M if its first token takes 5 s or less, else the smallest available Qwen model"
+  embed:
+    model: qwen3-embedding-0.6b
+    quant: f16
+  judge:
+    model: llama-3.2-3b-instruct
+    quant: Q8_0
+
+tiers:
+  # 12 GB: the design target.
+  g12:
+    specialist_hot_set: 2
+    grpo: "none (possibly at 2B, after the child gate, as a signed switch for narrow verifiable families)"
+    stages:
+      infant:
+        llm-main: {model: qwen3.5-2b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-2b, quant: Q8_0}
+        train:
+          base: qwen3.5-2b
+          lora_dtype: from_tier_file
+          load_in_4bit: false
+          max_seq: 2048
+          when: "capacity.yaml qwen3.5-2b.train.seq2048.ok; else 1024"
+      child:
+        llm-main: {model: qwen3.5-4b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-4b, quant: Q8_0}
+        train:
+          base: qwen3.5-4b
+          lora_dtype: from_tier_file
+          load_in_4bit: false
+          max_seq: 2048
+          when: "capacity.yaml qwen3.5-4b.train.seq2048.ok; else 1024"
+          fallback: "4B QLoRA (load_in_4bit true), measured and gated on the served artifact; never a family switch"
+      later:               # adolescent and adult
+        llm-main: {model: qwen3.5-4b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-4b, quant: Q8_0}
+        train:
+          base: qwen3.5-4b
+          lora_dtype: from_tier_file
+          load_in_4bit: false
+          max_seq: 2048
+        option_9b:
+          requires:
+            - the QLoRA-vs-bf16 study shows non-inferiority
+            - "a measured dry run: smoke test plus a bench showing a full night fits the sleep window"
+            - a gate win over the 4B champion
+            - your signature on the growth spurt (GS2)
+          llm-main: {model: qwen3.5-9b, quant: Q4_K_M}
+          llm-eval: {model: qwen3.5-9b, quant: Q4_K_M}
+          train: {base: qwen3.5-9b, load_in_4bit: true, max_seq: 1024}
+          otherwise: "stays on 4B until the GPU upgrade"
+
+  # 16 GB: the same 2B on purpose (born small), with more room per night.
+  g16:
+    specialist_hot_set: 4
+    grpo: "a signed switch for 4B or smaller"
+    stages:
+      infant:
+        llm-main: {model: qwen3.5-2b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-2b, quant: Q8_0}
+        train: {base: qwen3.5-2b, lora_dtype: from_tier_file, load_in_4bit: false, max_seq: 2048}
+      child:
+        llm-main: {model: qwen3.5-4b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-4b, quant: Q8_0}
+        train:
+          base: qwen3.5-4b
+          lora_dtype: from_tier_file
+          load_in_4bit: false
+          max_seq: 4096
+          when: "the week-1 bench measures 1024 and 2048 only: start at 2048, raise after a measured run"
+      later:
+        llm-main: {model: qwen3.5-4b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-4b, quant: Q8_0}
+        train: {base: qwen3.5-4b, lora_dtype: from_tier_file, load_in_4bit: false, max_seq: 4096}
+        option_9b:
+          requires:
+            - the QLoRA-vs-bf16 study shows non-inferiority
+            - "a measured dry run: smoke test plus a bench showing a full night fits the sleep window"
+            - a gate win over the 4B champion
+            - your signature on the growth spurt (GS2)
+          llm-main: {model: qwen3.5-9b, quant: Q5_K_M, alternative_quant: Q6_K}
+          llm-eval: {model: qwen3.5-9b, quant: Q5_K_M, alternative_quant: Q6_K}
+          train: {base: qwen3.5-9b, load_in_4bit: true, max_seq: 2048}
+
+  # 24 GB (for example a used RTX 3090): the 9B trains in 16-bit after a signed growth spurt.
+  g24:
+    specialist_hot_set: 8
+    grpo: "a signed switch for 4B"
+    judge_upgrade: "a larger weekly advisory judge (not chosen yet; plan section 4)"
+    stages:
+      infant:
+        llm-main: {model: qwen3.5-2b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-2b, quant: Q8_0}
+        train: {base: qwen3.5-2b, lora_dtype: from_tier_file, load_in_4bit: false, max_seq: 2048}
+      child:
+        llm-main: {model: qwen3.5-4b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-4b, quant: Q8_0}
+        train: {base: qwen3.5-4b, lora_dtype: from_tier_file, load_in_4bit: false, max_seq: 4096}
+      later:
+        llm-main: {model: qwen3.5-9b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-9b, quant: Q8_0}
+        train: {base: qwen3.5-9b, lora_dtype: from_tier_file, load_in_4bit: false, max_seq: 2048}
+        requires:
+          - a measured dry run of the 9B on this card
+          - your signature on the growth spurt (GS2)
+        otherwise: "stays on 4B"
+
+  # Two GPUs: GPU0 serves all night while GPU1 trains and gates, so sleep costs no
+  # downtime. Models as on g24 (each card needs 24 GB or more for this tier).
+  g24x2:
+    specialist_hot_set: 8
+    grpo: "a signed switch for 4B"
+    devices:
+      llm-main: gpu0
+      llm-eval: gpu1
+      trainer: gpu1
+    vllm: "optional, one adapter per request (plan section 4)"
+    stages:
+      infant:
+        llm-main: {model: qwen3.5-2b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-2b, quant: Q8_0}
+        train: {base: qwen3.5-2b, lora_dtype: from_tier_file, load_in_4bit: false, max_seq: 2048}
+      child:
+        llm-main: {model: qwen3.5-4b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-4b, quant: Q8_0}
+        train: {base: qwen3.5-4b, lora_dtype: from_tier_file, load_in_4bit: false, max_seq: 4096}
+      later:
+        llm-main: {model: qwen3.5-9b, quant: Q8_0}
+        llm-eval: {model: qwen3.5-9b, quant: Q8_0}
+        train: {base: qwen3.5-9b, lora_dtype: from_tier_file, load_in_4bit: false, max_seq: 2048}
+        requires:
+          - a measured dry run of the 9B on this card
+          - your signature on the growth spurt (GS2)
+        experiment_only: "a ~27B dense same-family model, never served without the full growth-spurt protocol"

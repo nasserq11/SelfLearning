@@ -1,0 +1,7 @@
+# Build context for docker/distill/Dockerfile is the repo root; send only what it copies.
+# (BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile before the root's.)
+*
+!trainer
+!docker/distill
+**/__pycache__
+**/*.pyc

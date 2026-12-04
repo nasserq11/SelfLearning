@@ -1,0 +1,275 @@
+# infra/versions.lock: every version SelfLearning pins (TOML).
+#
+# Who writes what:
+#   - people, in a reviewed commit: [llama_cpp], [python.*], [local_images], image tags,
+#     model repos and file patterns, ZIM URLs;
+#   - infra/pin-digests.sh, on your machine: [images.<name>].digest;
+#   - infra/fetch-models.sh --record, on your machine: [models.<name>].revision, the
+#     [models.<name>.sha256] and [models.<name>.gguf_sha256] tables and [zim.<name>].sha256.
+# Commit the file after either script changed it.
+#
+# Read it from bash with python3 -I and tomllib (Python 3.11+, which Ubuntu 24.04 and
+# Debian 13 ship), for example:
+#   python3 -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["llama_cpp"]["commit"])' infra/versions.lock
+#
+# Trust on first use, stated honestly: model, judge and ZIM hashes are recorded the first
+# time you download them. From then on every fetch is checked against them, so a file that
+# is re-uploaded, corrupted on disk or swapped in transit is refused. What a first-use hash
+# cannot prove is that the first download was the file its publisher meant. To narrow that
+# gap, fetch-models.sh --record pins the Hugging Face commit and checks every file against
+# the hub's own LFS sha256 (or git blob id) at that commit, and checks each ZIM file against
+# the .sha256 that Kiwix publishes next to it when that is available, before it writes here.
+
+schema = 1
+
+[llama_cpp]
+# One pinned llama.cpp for everything: the CUDA and CPU llama-server, llama-cli,
+# llama-perplexity, llama-quantize and both converters (docker/llama-cpp). The tag is built
+# after the 2026-09-30 Qwen3.5 LoRA-converter fix (PR #28324). Changing it is a toolchain
+# change: rebuild the images, rerun the smoke tests and the golden run.
+repo = "https://github.com/ggml-org/llama.cpp"
+tag = "b12973"
+commit = "59b716523f1ba73be12a9f0f51eb4c072b7fa523"
+# GPU architectures compiled into the CUDA build: Turing, Ampere, Ada, Blackwell (consumer).
+# docker/llama-cpp/Dockerfile explains the list; add "61" or "70" for a Pascal or Volta card.
+cuda_architectures = "75;86;89;120"
+
+[python.trainer]
+# The nightly trainer (docker/trainer). Unsloth's own pins allow TRL <= 1.15 and
+# transformers <= 5.17. The cloud `trainer` dependency group in pyproject.toml uses the same
+# versions (tests check that).
+unsloth = "2026.11.13"
+unsloth_zoo = "2026.11.13"
+torch = "2.14.1"
+transformers = "5.17.0"
+trl = "1.15.0"
+peft = "0.22.0"
+datasets = "4.8.5"
+accelerate = "1.16.0"
+bitsandbytes = "0.50.2"
+sentencepiece = "0.2.3"
+
+[python.distill]
+# Plain TRL for DistillationTrainer, SDFT and GOLD (docker/distill). TRL 1.19.0 requires
+# transformers >= 4.56.2 (PyPI metadata); 5.17.0 is chosen so the distill image tokenizes
+# and renders chat templates exactly like the trainer image. The rest matches the trainer.
+trl = "1.19.0"
+peft = "0.22.0"
+transformers = "5.17.0"
+torch = "2.14.1"
+datasets = "4.8.5"
+accelerate = "1.16.0"
+bitsandbytes = "0.50.2"
+sentencepiece = "0.2.3"
+
+[python.convert]
+# The converter environment inside docker/llama-cpp: llama.cpp's own pins at the commit
+# above (requirements/requirements-convert_hf_to_gguf.txt and
+# requirements-convert_legacy_llama.txt), so convert_hf_to_gguf.py and
+# convert_lora_to_gguf.py run with the versions llama.cpp tests them with. torch is the
+# CPU build; the converters need no GPU.
+torch = "2.11.0"
+transformers = "4.57.6"
+numpy = "2.2.6"
+sentencepiece = "0.2.3"
+protobuf = "4.25.9"
+huggingface_hub = "0.36.2"
+
+[python.images]
+# Used only while building the images. docker/lock-requirements.sh turns the sections above
+# plus these into the hash-locked requirement files under docker/.
+pip = "26.3"
+# The torch wheels come from the PyTorch index, everything else from PyPI by hash.
+# PyPI's own torch 2.14.1 wheels are CUDA 13.0 builds; the cu128 index keeps the images on
+# CUDA 12.8 like the plan. Whether 2.14.1 has a cu128 build was not checked (the index is
+# unreachable from where this file was written): if the build cannot find it, rebuild with
+# torch_cuda_index = ".../cu130" (needs driver R580+, which the plan already requires).
+torch_cuda_index = "https://download.pytorch.org/whl/cu128"
+torch_cpu_index = "https://download.pytorch.org/whl/cpu"
+pypi_index = "https://pypi.org/simple"
+torchvision = "0.29.1"      # the torchvision built with torch 2.14.1; Unsloth requires it
+xformers = "0.0.35"         # the version Unsloth's own image uses; a CUDA 12 build
+safetensors = "0.8.0"       # same pin as the cloud `trainer` group
+resolved_at = "2026-12-04T00:00:00Z"   # uv --exclude-newer: the locks resolve as of this date
+
+[local_images]
+# Images docker/build.sh builds on your machine from the pins above. fetch-models.sh,
+# brainctl and later the gpu-steward refer to them by these names.
+llama_cpp_cuda = "selflearning/llama-cpp:b12973-cuda"
+llama_cpp_cpu = "selflearning/llama-cpp:b12973-cpu"
+trainer = "selflearning/trainer:2026.11.13"
+trainer_peft = "selflearning/trainer:2026.11.13-peft"
+distill = "selflearning/distill:trl-1.19.0"
+
+# Base images. People choose the tags; infra/pin-digests.sh resolves each tag to the digest
+# of its multi-arch index on your machine and writes it here, and docker/build.sh builds
+# only from repo:tag@digest (it refuses an empty digest unless you pass --allow-unpinned).
+# seen_2026_12_04 is the digest the same tag had on Docker Hub on 2026-12-04, kept only as
+# a cross-check: if pin-digests.sh finds a different one, the tag was re-pushed since then,
+# so find out why before you trust it.
+
+[images.cuda-devel]
+repo = "docker.io/nvidia/cuda"
+tag = "12.8.1-devel-ubuntu24.04"
+digest = ""
+seen_2026_12_04 = "sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66"
+used_by = ["docker/llama-cpp: CUDA build stage"]
+
+[images.cuda-runtime]
+repo = "docker.io/nvidia/cuda"
+tag = "12.8.1-runtime-ubuntu24.04"
+digest = ""
+seen_2026_12_04 = "sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867"
+used_by = ["docker/llama-cpp: cuda target", "docker/trainer", "docker/distill"]
+
+[images.ubuntu]
+repo = "docker.io/library/ubuntu"
+tag = "noble-20261120.1"
+digest = ""
+seen_2026_12_04 = "sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+used_by = ["docker/llama-cpp: source checkout, CPU build stage and cpu target"]
+
+[images.python]
+repo = "docker.io/library/python"
+tag = "3.12.16-slim-trixie"
+digest = ""
+seen_2026_12_04 = "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+used_by = []   # reserved for docker/unit (the region image, M1); no M0 image uses it
+
+[images.unsloth]
+# Not a base image. Unsloth's own image closest to the unsloth 2026.11.13 release (built
+# 2026-11-30 from commit ab27b9b, whose version is 2026.11.13). It ships torch 2.11.0+cu128,
+# so it cannot carry the torch 2.14.1 pin above, and docker/trainer is built from
+# cuda-runtime instead (docker/README.md has the details). Pinned so you can run Unsloth's
+# own tested stack once as a diagnostic if the trainer image fails on your card.
+repo = "docker.io/unsloth/unsloth"
+tag = "core-v0.1.926-beta"
+digest = ""
+seen_2026_12_04 = "sha256:7e84252eb867851ee6d85c2a521f64e3e1e33035ea44daa956c3620ba336c4ec"
+used_by = []
+
+# Models. fetch-models.sh downloads `files` (Hugging Face include patterns) at `revision`
+# into /srv/selflearning/models/hf/<name>/. For kind = "hf" it then builds every quant in
+# `gguf` with the pinned llama.cpp image into
+# /srv/selflearning/models/gguf/<name>/<name>-<quant>.gguf, so the served file always comes
+# from the exact copy the trainer uses. For kind = "gguf" (a ready-made GGUF) it hard-links
+# the downloaded file to that same path. `revision` stays "main" until --record replaces it
+# with the commit it downloaded. Thinking mode is off everywhere (enable_thinking false).
+
+[models."qwen3.5-0.8b"]
+kind = "hf"
+role = "llm-night (CPU night responder)"
+hf_repo = "Qwen/Qwen3.5-0.8B"
+revision = "main"
+files = ["*.json", "*.safetensors", "*.txt", "*.jinja", "tokenizer.model", "LICENSE*", "README.md"]
+gguf = ["f16", "Q4_K_M"]
+fetch_by_default = true
+
+[models."qwen3.5-0.8b".sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3.5-0.8b".gguf_sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3.5-2b"]
+kind = "hf"
+role = "infant base (llm-main, llm-eval); Q4_K_M is the other llm-night candidate"
+hf_repo = "Qwen/Qwen3.5-2B"
+revision = "main"
+files = ["*.json", "*.safetensors", "*.txt", "*.jinja", "tokenizer.model", "LICENSE*", "README.md"]
+gguf = ["f16", "Q8_0", "Q4_K_M"]
+fetch_by_default = true
+
+[models."qwen3.5-2b".sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3.5-2b".gguf_sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3.5-4b"]
+kind = "hf"
+role = "child base (llm-main, llm-eval)"
+hf_repo = "Qwen/Qwen3.5-4B"
+revision = "main"
+files = ["*.json", "*.safetensors", "*.txt", "*.jinja", "tokenizer.model", "LICENSE*", "README.md"]
+gguf = ["f16", "Q8_0"]
+fetch_by_default = true
+
+[models."qwen3.5-4b".sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3.5-4b".gguf_sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3.5-9b"]
+# Fetched only on request (fetch-models.sh --only qwen3.5-9b), when the 9B dry run of a
+# later stage is due (config/models.yaml lists the conditions). About 18 GB of safetensors.
+kind = "hf"
+role = "later base, only behind the dry-run condition"
+hf_repo = "Qwen/Qwen3.5-9B"
+revision = "main"
+files = ["*.json", "*.safetensors", "*.txt", "*.jinja", "tokenizer.model", "LICENSE*", "README.md"]
+gguf = ["f16", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
+fetch_by_default = false
+
+[models."qwen3.5-9b".sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3.5-9b".gguf_sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3-embedding-0.6b"]
+# Frozen forever once memory holds its first embedding (1024 dimensions, last-token pooling
+# from 1_Pooling/config.json). f16 is the served file; Q8_0 is built only so the week-1
+# bench can show what it would have cost.
+kind = "hf"
+role = "embed (CPU)"
+hf_repo = "Qwen/Qwen3-Embedding-0.6B"
+revision = "main"
+files = ["*.json", "*.safetensors", "*.txt", "*.jinja", "tokenizer.model", "LICENSE*", "README.md"]
+gguf = ["f16", "Q8_0"]
+fetch_by_default = true
+
+[models."qwen3-embedding-0.6b".sha256]
+# filled by fetch-models.sh --record
+
+[models."qwen3-embedding-0.6b".gguf_sha256]
+# filled by fetch-models.sh --record
+
+[models."llama-3.2-3b-instruct"]
+# The advisory judge: a different family on purpose, Q8_0, CPU only, audit nights only.
+# Meta's own repo is gated, so this is a third-party ungated GGUF mirror: the repo name,
+# the file name and the mirror's faithfulness are unverified (see docker/README.md). The
+# Llama 3.2 Community License applies to the weights.
+kind = "gguf"
+role = "judge (CPU, advisory, audit nights)"
+hf_repo = "bartowski/Llama-3.2-3B-Instruct-GGUF"
+revision = "main"
+files = ["*Q8_0.gguf"]
+gguf = ["Q8_0"]
+fetch_by_default = true
+
+[models."llama-3.2-3b-instruct".sha256]
+# filled by fetch-models.sh --record
+
+[models."llama-3.2-3b-instruct".gguf_sha256]
+# filled by fetch-models.sh --record
+
+# Kiwix ZIM files for offline reading (tier 1, memory only), saved to
+# /srv/selflearning/zim/. The file names and sizes below are unverified: download.kiwix.org
+# was unreachable where this was written. Before the first fetch, open
+# https://download.kiwix.org/zim/wikipedia/ and put the newest matching file name in `url`.
+
+[zim.wikipedia-en-nopic]
+url = "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_nopic_2026-10.zim"
+size_gb_approx = 50
+sha256 = ""
+fetch_by_default = true
+
+[zim.wikipedia-en-simple-nopic]
+# Small starter: Simple English Wikipedia without pictures (about 1 GB), enough to test
+# kiwix-serve and the reader before the big file arrives.
+url = "https://download.kiwix.org/zim/wikipedia/wikipedia_en_simple_all_nopic_2026-10.zim"
+size_gb_approx = 1
+sha256 = ""
+fetch_by_default = true
