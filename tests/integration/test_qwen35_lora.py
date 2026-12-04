@@ -10,8 +10,8 @@ Qwen3_5ForConditionalGeneration checkpoint laid out like the real ones):
 
 - the pinned converter fuses exactly what lora_fuse expects, and the test base really is
   fused (so nothing here passes vacuously);
-- `brainctl smoke-test` passes on it with the production conversion: the sentinel at scale
-  1.0 and not at 0.0;
+- `brainctl smoke-test` passes on it with the production conversion and a Q8_0 base made by
+  the pinned llama-quantize (the served layout): the sentinel at scale 1.0 and not at 0.0;
 - with a LoRA whose every module matters (random lora_B), llama-server's next-token
   log-probabilities equal HF + PEFT's at scales 1.0, 0.5 and 0.0 (f32 base, f16 adapter),
   and removing any one fused part in HF moves them far more than the tolerance. This also
@@ -110,15 +110,29 @@ def base_f32(
 
 
 @pytest.fixture(scope="session")
+def base_q8(
+    tmp_path_factory: pytest.TempPathFactory, toolchain: tuple[Path, Path], base_f16: Path
+) -> Path:
+    """The served layout: Q8_0 from the f16 conversion by the pinned llama-quantize."""
+    out = tmp_path_factory.mktemp("q35-q8") / "tiny-qwen35.Q8_0.gguf"
+    proc = subprocess.run(
+        [str(toolchain[1] / "llama-quantize"), str(base_f16), str(out), "Q8_0"],
+        capture_output=True, text=True, check=False, timeout=600,
+    )  # fmt: skip
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    return out
+
+
+@pytest.fixture(scope="session")
 def smoke(
     tmp_path_factory: pytest.TempPathFactory,
     toolchain: tuple[Path, Path],
     threads: str,
     convert_python_args: list[str],
     tiny_qwen35: Path,
-    base_f16: Path,
+    base_q8: Path,
 ) -> tuple[int, Path, dict[str, Any]]:
-    """`brainctl smoke-test` on the tiny Qwen3.5 with its served (fused) base GGUF."""
+    """`brainctl smoke-test` on the tiny Qwen3.5 with its served (fused, Q8_0) base GGUF."""
     from selflearning.cli import brainctl
     from trainer.tiny import TINY_SMOKE_LR
 
@@ -128,7 +142,7 @@ def smoke(
     code = brainctl.main(
         [
             "smoke-test", "--runner", "local", "--base-hf", str(tiny_qwen35),
-            "--base-gguf", str(base_f16), "--lr", str(TINY_SMOKE_LR), "--threads", threads,
+            "--base-gguf", str(base_q8), "--lr", str(TINY_SMOKE_LR), "--threads", threads,
             "--llama-cpp-dir", str(cpp), "--llama-bin-dir", str(bin_dir),
             "--run-dir", str(run), "--workdir", str(workdir), *convert_python_args,
         ]
@@ -138,7 +152,7 @@ def smoke(
 
 
 def test_the_pinned_converter_fuses_what_lora_fuse_expects(
-    toolchain: tuple[Path, Path], convert_python: str, base_f16: Path
+    toolchain: tuple[Path, Path], convert_python: str, base_f16: Path, base_q8: Path
 ) -> None:
     from trainer.lora_fuse import FUSED_PARTS, import_gguf
 
@@ -165,15 +179,16 @@ def test_the_pinned_converter_fuses_what_lora_fuse_expects(
         assert table, f"{arch}: the pinned converter no longer fuses anything; recheck lora_fuse"
         for fused, parts in table:
             assert FUSED_PARTS.get(fused) == tuple(parts), (arch, fused, parts)
-    # and the base the other tests use really has the fused layout
+    # and the bases the other tests use really have the fused layout
     gguf = import_gguf(cpp)
-    names = {t.name for t in gguf.GGUFReader(str(base_f16)).tensors}
-    for bid in (0, 1, 2):  # the linear-attention layers
-        assert f"blk.{bid}.attn_qkv_gate.weight" in names
-        assert f"blk.{bid}.ssm_beta_alpha.weight" in names
-        for part in ("attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"):
-            assert f"blk.{bid}.{part}.weight" not in names
-    assert "blk.3.attn_q.weight" in names  # the full-attention layer is not fused
+    for base in (base_f16, base_q8):
+        names = {t.name for t in gguf.GGUFReader(str(base)).tensors}
+        for bid in (0, 1, 2):  # the linear-attention layers
+            assert f"blk.{bid}.attn_qkv_gate.weight" in names
+            assert f"blk.{bid}.ssm_beta_alpha.weight" in names
+            for part in ("attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"):
+                assert f"blk.{bid}.{part}.weight" not in names
+        assert "blk.3.attn_q.weight" in names  # the full-attention layer is not fused
 
 
 def test_smoke_test_passes_on_the_fused_qwen35_base(
@@ -201,7 +216,8 @@ def test_smoke_test_passes_on_the_fused_qwen35_base(
     assert fit["pairs_kept"] == 31 - 12
     assert fit["fused_rank"] == [32]
     assert fit["zero_parts"] == 0
-    assert convert["base_converted"] is False  # the served GGUF, as on the box
+    assert convert["base_converted"] is False  # the served Q8_0 GGUF, as on the box
+    assert convert["base_gguf"].endswith(".Q8_0.gguf")
     assert not (workdir / "adapter.f16.unfitted.gguf").exists()
     # served: llama-server loaded it, the sentinel at 1.0 and not at 0.0
     assert check["prompt_tokens_match"] is True

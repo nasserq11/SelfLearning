@@ -272,7 +272,7 @@ def _load_unsloth(hf_dir: Path, r: Resolved, *, max_seq_length: int, seed: int) 
 def checkpointing_mode(backend: str) -> str:
     """How gradient checkpointing is switched on; the bench and the trainer use the same."""
     if backend == "unsloth":
-        return "unsloth: use_gradient_checkpointing='unsloth' at get_peft_model (offloaded)"
+        return "unsloth: use_gradient_checkpointing='unsloth' at get_peft_model, not re-enabled"
     return "transformers: gradient_checkpointing_enable(use_reentrant=False)"
 
 
@@ -305,9 +305,10 @@ def _training_args(r: Resolved, settings: TrainSettings, work: Path) -> dict[str
     """TrainingArguments shared by both engines (the genome, explicit everywhere).
 
     Gradient checkpointing: the Trainer switches it on only for the PEFT backend. An Unsloth
-    model already has Unsloth's own (offloaded) checkpointing from get_peft_model, and a
-    second gradient_checkpointing_enable from the Trainer would rebind it with other
-    arguments; the bench measures Unsloth's own mode, so the nights must run it too.
+    model already has Unsloth's own checkpointing from get_peft_model (it chooses whether to
+    offload), and a second gradient_checkpointing_enable from the Trainer, with
+    use_reentrant=False, would rebind it with other arguments; the bench measures Unsloth's
+    own mode, so the nights must run it too (both reports record the functions bound).
     """
     hf_checkpointing = r.backend != "unsloth"
     return {

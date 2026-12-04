@@ -208,3 +208,118 @@ def test_dry_run_bench_with_the_peft_backend(capsys: pytest.CaptureFixture[str])
 def test_capacity_entry_keys_are_json_serialisable() -> None:
     # gpu_summary's output goes into capacity.yaml through pydantic and yaml
     json.dumps(gpu_summary(GPUS, _capacity(soak=True), 170))
+
+
+# --------------------------------------------------------------------------- device memory
+
+MIB = 2**20
+
+
+class FakeCuda:
+    """torch.cuda as DeviceMemory uses it: memory in use is read from a script."""
+
+    def __init__(self, used_mib: list[int], total_mib: int, reserved_mib: int, alloc_mib: int):
+        self.used = [u * MIB for u in used_mib]
+        self.total, self.reserved, self.allocated = (
+            total_mib * MIB,
+            reserved_mib * MIB,
+            alloc_mib * MIB,
+        )
+
+    def mem_get_info(self) -> tuple[int, int]:
+        used = self.used.pop(0) if len(self.used) > 1 else self.used[0]
+        return self.total - used, self.total
+
+    def max_memory_reserved(self) -> int:
+        return self.reserved
+
+    def max_memory_allocated(self) -> int:
+        return self.allocated
+
+
+class FakeTorch:
+    def __init__(self, cuda: FakeCuda) -> None:
+        self.cuda = cuda
+
+
+def test_device_memory_reports_what_the_card_had_in_use() -> None:
+    from trainer.bench import DeviceMemory
+
+    # 500 MiB before the load (CUDA context), then two steps sampled at 9000 and 9500 MiB
+    memory = DeviceMemory(FakeTorch(FakeCuda([500, 9000, 9500], 12288, 8600, 7000)))
+    memory.sample()
+    memory.sample()
+    report = memory.report()
+    assert report["peak_vram_mib"] == 9500  # not the 7000 MiB of live tensors
+    assert report["peak_allocated_mib"] == 7000
+    assert report["peak_reserved_mib"] == 8600
+    assert report["device_used_before_load_mib"] == 500
+    assert report["memory_total_mib"] == 12288
+    assert report["headroom_mib"] == 12288 - 9500
+    assert report["fits"] is True
+    assert "ok_reason" not in report
+
+
+def test_device_memory_floor_and_the_95_percent_rule() -> None:
+    from trainer.bench import DeviceMemory
+
+    # a sample that missed the peak: the context plus the allocator's peak reserve is the
+    # floor (600 + 11200 MiB), and that is above 95% of a 12 GiB card
+    memory = DeviceMemory(FakeTorch(FakeCuda([600, 1000], 12288, 11200, 10000)))
+    memory.sample()
+    report = memory.report()
+    assert report["peak_vram_mib"] == 11800
+    assert report["fits"] is False
+    assert "95%" in report["ok_reason"]
+
+
+# --------------------------------------------------------------------------- bench fallback
+
+
+class FakeDockerRunner:
+    """Bench.train's view of a runner: the Unsloth train job fails, the PEFT one passes."""
+
+    kind = "docker"
+    dry_run = False
+    llama = None
+
+    def __init__(self, codes: dict[str, int]) -> None:
+        self.codes = codes
+        self.jobs: list[tuple[str, list[str]]] = []
+        self.lines: list[str] = []
+
+    def run_job(self, job: str, args: list[str], **kwargs: Any) -> int:
+        flavor = kwargs.get("flavor", "unsloth")
+        self.jobs.append((flavor, list(args)))
+        return self.codes[flavor]
+
+    def out(self, line: str) -> None:
+        self.lines.append(line)
+
+
+def _bench(runner: FakeDockerRunner, backend: str = "auto", fallback: bool = True) -> Any:
+    from selflearning.cli.bench_cmd import Bench, BenchOptions
+
+    opts = BenchOptions(
+        models=["qwen3.5-2b"], models_dir=Path("/m"), run_root=Path("/r"), out=Path("/o"),
+        tier="g12", backend=backend, fallback=fallback,
+    )  # fmt: skip
+    return Bench(runner, opts)  # type: ignore[arg-type]
+
+
+def test_bench_train_falls_back_to_the_peft_image() -> None:
+    runner = FakeDockerRunner({"unsloth": 1, "peft": 0})
+    temps, notes = _bench(runner).train("qwen3.5-2b", Path("/m/hf"), Path("/r/w"), [], None, 0.0)
+    assert temps is None
+    assert [flavor for flavor, _ in runner.jobs] == ["unsloth", "peft"]
+    assert "--backend peft" in " ".join(runner.jobs[1][1])
+    assert "backend_fallback" in notes
+    assert any("repeating it in the plain PEFT/TRL image" in line for line in runner.lines)
+
+
+@pytest.mark.parametrize(("backend", "fallback"), [("unsloth", True), ("auto", False)])
+def test_no_fallback_when_asked_or_explicit(backend: str, fallback: bool) -> None:
+    runner = FakeDockerRunner({"unsloth": 1, "peft": 0})
+    with pytest.raises(RuntimeError, match="train bench failed"):
+        _bench(runner, backend, fallback).train("m", Path("/h"), Path("/w"), [], None, 0.0)
+    assert [flavor for flavor, _ in runner.jobs] == ["unsloth"]

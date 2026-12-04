@@ -63,16 +63,19 @@ def _first(candidates: Iterable[str | None], ok: Callable[[Path], bool]) -> Path
 
 @pytest.fixture(scope="session")
 def toolchain() -> tuple[Path, Path]:
-    """(pinned llama.cpp checkout, directory holding its CPU llama-server)."""
+    """(pinned llama.cpp checkout, directory holding its CPU llama-server and llama-quantize)."""
     absent = [m for m in TRAINER_MODULES if importlib.util.find_spec(m) is None]
     if absent:
         missing(f"trainer group not installed ({', '.join(absent)}); run: uv sync --group trainer")
     cpp = _first(LLAMA_CPP_DIRS, lambda p: (p / "convert_lora_to_gguf.py").is_file())
     if cpp is None:
         missing("pinned llama.cpp checkout not found; set SL_LLAMA_CPP_DIR")
-    bin_dir = _first(LLAMA_BIN_DIRS, lambda p: (p / "llama-server").is_file())
+    bin_dir = _first(
+        LLAMA_BIN_DIRS,
+        lambda p: (p / "llama-server").is_file() and (p / "llama-quantize").is_file(),
+    )
     if bin_dir is None:
-        missing("llama-server CPU build not found; set SL_LLAMA_BIN_DIR")
+        missing("llama-server and llama-quantize CPU build not found; set SL_LLAMA_BIN_DIR")
     assert cpp is not None
     assert bin_dir is not None
     return cpp, bin_dir

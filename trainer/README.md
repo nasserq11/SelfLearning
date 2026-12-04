@@ -97,10 +97,10 @@ night-responder candidates; then the GPU power limit.
   length whose device peak is above 95% of the card is `ok: false`.
 - **Same training as the nights**: the bench switches gradient checkpointing on exactly as
   the nightly Trainer does (PEFT: transformers' non-reentrant checkpointing; Unsloth: its own
-  offloaded mode from `get_peft_model`, which the Trainer is told not to re-enable), and
-  records the backend and the checkpointing actually bound. With `--backend auto` a train
-  phase that fails in the Unsloth image is repeated in the PEFT/TRL image, and the file says
-  so.
+  mode from `get_peft_model`, which the Trainer is told not to re-enable), and records the
+  backend and the checkpoint functions actually bound (the nightly report records the same,
+  so the two can be compared on the box). With `--backend auto` a train phase that fails in
+  the Unsloth image is repeated in the PEFT/TRL image, and the file says so.
 - **Temperature**: with `--apply-power-limit` (root) the limit is 85% of the default while
   training; the last model then keeps training for `--soak-minutes` (default 10) at its
   longest length that fitted, and `temp_c_at_85pct_power` is the maximum of that soak's last

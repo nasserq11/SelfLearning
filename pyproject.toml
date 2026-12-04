@@ -24,10 +24,12 @@ requires = ["uv_build>=0.11,<0.14"]
 build-backend = "uv_build"
 
 [dependency-groups]
+# numpy: the unit tests of trainer/lora_fuse.py's fusion math run without the trainer group.
 dev = [
     "pytest>=9.0",
     "ruff==0.17.6",
     "hypothesis>=6.150",
+    "numpy>=2.0",
 ]
 # Used only by trainer/ (the trainer image runs the same pins on CUDA; the cloud runs them
 # on CPU). The pins must equal infra/versions.lock [python.trainer]; tests/unit/test_brainctl.py
