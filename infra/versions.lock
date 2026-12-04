@@ -31,7 +31,8 @@ repo = "https://github.com/ggml-org/llama.cpp"
 tag = "b12973"
 commit = "59b716523f1ba73be12a9f0f51eb4c072b7fa523"
 # GPU architectures compiled into the CUDA build: Turing, Ampere, Ada, Blackwell (consumer).
-# docker/llama-cpp/Dockerfile explains the list; add "61" or "70" for a Pascal or Volta card.
+# docker/llama-cpp/Dockerfile explains the list. A Pascal or Volta card would also need "61"
+# or "70" here, and the trainer images do not support it (see [python.images]).
 cuda_architectures = "75;86;89;120"
 
 [python.trainer]
@@ -80,15 +81,25 @@ huggingface_hub = "0.36.2"
 # plus these into the hash-locked requirement files under docker/.
 pip = "26.3"
 # The torch wheels come from the PyTorch index, everything else from PyPI by hash.
-# PyPI's own torch 2.14.1 wheels are CUDA 13.0 builds; the cu128 index keeps the images on
-# CUDA 12.8 like the plan. Whether 2.14.1 has a cu128 build was not checked (the index is
-# unreachable from where this file was written): if the build cannot find it, rebuild with
-# torch_cuda_index = ".../cu130" (needs driver R580+, which the plan already requires).
-torch_cuda_index = "https://download.pytorch.org/whl/cu128"
+# torch 2.14.1 has no CUDA 12.8 build: PyTorch's release matrix at tag v2.14.1
+# (.github/scripts/generate_binary_build_matrix.py, .ci/manywheel/build_env_setup.py) builds
+# CUDA 12.6 (compute capability 5.0-9.0: Maxwell to Hopper, no Blackwell) and CUDA 13.0 and
+# 13.2 (7.5-12.0: Turing to Blackwell). So the images use CUDA 13.0, the same build as
+# PyPI's torch 2.14.1 (sm_75 sm_80 sm_86 sm_90 sm_100 sm_120, checked); it needs driver R580+,
+# which the plan already requires. The supported cards are therefore Turing (RTX 20, GTX 16,
+# T4) and newer; inventory.sh --vm stops on anything older. The CUDA 12.6 index is the
+# documented way out for a Pascal or Volta card (docker/build.sh --torch-cuda-index ...;
+# trainer-peft only, since Unsloth's Triton kernels need compute capability 7.0+): a
+# toolchain decision to record in docs/decisions/, never a silent switch.
+torch_cuda_index = "https://download.pytorch.org/whl/cu130"
 torch_cpu_index = "https://download.pytorch.org/whl/cpu"
 pypi_index = "https://pypi.org/simple"
 torchvision = "0.29.1"      # the torchvision built with torch 2.14.1; Unsloth requires it
-xformers = "0.0.35"         # the version Unsloth's own image uses; a CUDA 12 build
+# xformers: the version Unsloth's own image uses. unsloth 2026.11.13 requires xformers on
+# Linux x86_64, so it must be installed for `pip check`. PyPI's 0.0.35 is a CUDA 12 build
+# (its _C.so needs libcudart.so.12): next to torch's CUDA 13 it may not load, and then
+# Unsloth prints a notice and uses PyTorch's SDPA instead (unsloth/models/_utils.py).
+xformers = "0.0.35"
 safetensors = "0.8.0"       # same pin as the cloud `trainer` group
 resolved_at = "2026-12-04T00:00:00Z"   # uv --exclude-newer: the locks resolve as of this date
 

@@ -1,16 +1,23 @@
 """brainctl bench: measure the box and write config/capacity.yaml (docs/PLAN.md, section 14).
 
 Per base model (default qwen3.5-2b and qwen3.5-4b):
-  train    peak VRAM and optimizer-step time at sequence 1024 and 2048 (trainer image)
-  convert  adapter conversion time, convert_s (llama-cpp image)
+  train    device-level peak VRAM and optimizer-step time at sequence 1024 and 2048 (trainer
+           image), with the nightly trainer's gradient checkpointing; the backend that
+           measured it (unsloth or peft) is recorded. With --backend auto, a train phase
+           that fails in the Unsloth image is repeated once in the plain PEFT/TRL image, as
+           the smoke test does, and the file says so.
+  convert  adapter conversion time as a night runs it, convert_s (llama-cpp image)
   serve    llama-server with the llm-main flags and the bench adapter at scale 1.0:
            prompt and generation speed, first-token p50/p95; then a stop and a fresh
            start of the same server gives restart_s
 Night responder: qwen3.5-0.8b Q4_K_M on the CPU server, and qwen3.5-2b Q4_K_M as the other
 candidate (used if its first token takes 5 s or less); every candidate is recorded.
 GPU: the power limit; with --apply-power-limit (root) the limit is set to 85% of the
-default during the training runs, the temperature is sampled, and the old limit is
-restored.
+default during the training runs, the temperature and memory in use are sampled, and the
+old limit is restored. The last model's train phase then keeps training for
+--soak-minutes (default 10) at its longest length that fitted, and temp_c_at_85pct_power
+is the temperature at the end of that soak (the maximum of its last minute), so a short
+run's cooler reading is never reported as the steady state.
 
 --cpu-tiny (the cloud): the same steps with the tiny random model on CPU. The file says
 real: false and goes to the run directory, never to config/capacity.yaml. Night budgets
@@ -56,6 +63,8 @@ class BenchOptions:
     expected_commit: str | None = None
     apply_power_limit: bool = False
     power_pct: float = 85.0
+    soak_minutes: float = 10.0
+    fallback: bool = True
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -113,33 +122,94 @@ class Bench:
         self._check(self.runner.run_job("convert", args, mounts=mounts, workdir=root), "tiny GGUF")
         return tiny, gguf
 
+    def _train_args(self, base_hf: Path, work: Path, backend: str, soak_s: float) -> list[str]:
+        opts = self.opts
+        train = ["bench", "--phase", "train", "--base-hf", str(base_hf), "--workdir", str(work),
+                 "--out", str(work / "train.json"), "--seq", ",".join(str(s) for s in SEQS),
+                 "--steps", str(opts.steps), "--lora-dtype", opts.lora_dtype,
+                 "--backend", backend]  # fmt: skip
+        if opts.cpu_tiny:
+            train += ["--device", "cpu", "--warmup-steps", "1"]
+        if opts.threads:
+            train += ["--threads", str(opts.threads)]
+        if soak_s > 0:
+            train += ["--soak-s", f"{soak_s:g}"]
+        return train
+
+    def train(
+        self, name: str, base_hf: Path, work: Path, mounts: list[Mount], sampler: Any, soak_s: float
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """The train phase, repeated once in the plain PEFT/TRL image if the Unsloth image
+        fails (backend auto, docker runner), like the smoke test. Returns the sampler's
+        summary (with the soak temperature when a soak ran) and notes for the file."""
+        opts, runner = self.opts, self.runner
+        flavor = "peft" if opts.backend == "peft" else "unsloth"
+        notes: dict[str, Any] = {}
+        if sampler is not None:
+            sampler.start()
+        try:
+            args = self._train_args(base_hf, work, opts.backend, soak_s)
+            rc = runner.run_job("train", args, mounts=mounts, workdir=work, flavor=flavor)
+            retry = (
+                rc != 0
+                and opts.fallback
+                and opts.backend == "auto"
+                and runner.kind == "docker"
+                and flavor == "unsloth"
+            )
+            if retry:
+                runner.out(
+                    f"{name}: the train bench failed in the Unsloth image (exit code {rc}); "
+                    "repeating it in the plain PEFT/TRL image"
+                )
+                if sampler is not None:
+                    sampler.stop()
+                    sampler.start()
+                args = self._train_args(base_hf, work, "peft", soak_s)
+                rc = runner.run_job("train", args, mounts=mounts, workdir=work, flavor="peft")
+                notes["backend_fallback"] = (
+                    "the Unsloth image failed this train bench; measured in the plain PEFT/TRL "
+                    "image, which the nights must then use on this card"
+                )
+            self._check(rc, f"{name} train bench")
+        finally:
+            temps = sampler.stop() if sampler is not None else None
+        if temps is not None and soak_s > 0 and not runner.dry_run:
+            soak = _read(work / "train.json").get("soak") or {}
+            if soak.get("started_at_unix") and soak.get("ended_at_unix"):
+                temps["soak"] = self.soak_temperature(sampler, soak)
+        return temps, notes
+
+    @staticmethod
+    def soak_temperature(sampler: Any, soak: dict[str, Any]) -> dict[str, Any]:
+        import importlib
+
+        gpu = importlib.import_module("trainer.gpu")
+        return {
+            **gpu.soak_temperature(
+                sampler.samples, float(soak["started_at_unix"]), float(soak["ended_at_unix"])
+            ),
+            "seq": soak.get("seq"),
+            "steps": soak.get("steps"),
+        }
+
     def model(
-        self, name: str, base_hf: Path, gguf: Path, ro: list[Path], sampler: Any
+        self,
+        name: str,
+        base_hf: Path,
+        gguf: Path,
+        ro: list[Path],
+        sampler: Any,
+        soak_s: float = 0.0,
     ) -> dict[str, Any]:
         opts, runner = self.opts, self.runner
         work = opts.run_root / name
         if not runner.dry_run:
             work.mkdir(parents=True, exist_ok=True)
         mounts = [Mount(p) for p in ro] + [Mount(work, read_only=False)]
-        seqs = ",".join(str(s) for s in SEQS)
-        train = ["bench", "--phase", "train", "--base-hf", str(base_hf), "--workdir", str(work),
-                 "--out", str(work / "train.json"), "--seq", seqs, "--steps", str(opts.steps),
-                 "--lora-dtype", opts.lora_dtype, "--backend", opts.backend]  # fmt: skip
-        if opts.cpu_tiny:
-            train += ["--device", "cpu", "--warmup-steps", "1"]
-        if opts.threads:
-            train += ["--threads", str(opts.threads)]
-        flavor = "peft" if opts.backend == "peft" else "unsloth"
-        if sampler is not None:
-            sampler.start()
-        try:
-            self._check(
-                runner.run_job("train", train, mounts=mounts, workdir=work, flavor=flavor),
-                f"{name} train bench",
-            )
-        finally:
-            temps = sampler.stop() if sampler is not None else None
-        convert = ["bench", "--phase", "convert", "--base-hf", str(base_hf), "--workdir", str(work),
+        temps, notes = self.train(name, base_hf, work, mounts, sampler, soak_s)
+        convert = ["bench", "--phase", "convert", "--base-hf", str(base_hf),
+                   "--base-gguf", str(gguf), "--workdir", str(work),
                    "--out", str(work / "convert.json"), *self._conv_dir()]  # fmt: skip
         self._check(
             runner.run_job("convert", convert, mounts=mounts, workdir=work), f"{name} convert bench"
@@ -212,10 +282,16 @@ class Bench:
             "train": {
                 "lora_dtype": t["lora_dtype"],
                 **{f"seq{n}": t["train"][f"seq{n}"] for n in SEQS},
+                # what measured it: the nights must train with the same backend and mode
+                "backend": t.get("backend") or (t.get("resolved") or {}).get("backend"),
+                "gradient_checkpointing": t.get("gradient_checkpointing"),
+                **notes,
             },
             "restart_s": round(restart_s, 3),
             "convert_s": c["convert_s"],
         }
+        if t.get("soak"):
+            entry["train"]["soak"] = {k: v for k, v in t["soak"].items() if not k.endswith("_unix")}
         if opts.cpu_tiny:
             entry["train"]["peak_rss_mib"] = t.get("peak_rss_mib")
         if temps is not None:
@@ -310,7 +386,11 @@ def run_bench(runner: Runner, opts: BenchOptions) -> int:
             )
             night = bench.night(tiny_gguf, [opts.run_root], "tiny-random-llama", "Q8_0")
         else:
-            for name in opts.models:
+            # The soak runs once, at the end of the last (largest) model's train phase,
+            # under the 85% limit, for the steady-state temperature.
+            under_limit = limit_applied or (runner.dry_run and opts.apply_power_limit)
+            soak_s = opts.soak_minutes * 60.0 if under_limit else 0.0
+            for i, name in enumerate(opts.models):
                 base_hf, gguf = (
                     hf_dir(opts.models_dir, name),
                     gguf_path(opts.models_dir, name, opts.quant),
@@ -321,7 +401,10 @@ def run_bench(runner: Runner, opts: BenchOptions) -> int:
                             raise FileNotFoundError(
                                 f"{path} is missing; run infra/fetch-models.sh first"
                             )
-                capacity[name] = bench.model(name, base_hf, gguf, [opts.models_dir], sampler)
+                last = i == len(opts.models) - 1
+                capacity[name] = bench.model(
+                    name, base_hf, gguf, [opts.models_dir], sampler, soak_s if last else 0.0
+                )
             candidates = []
             for i, (model, quant) in enumerate(opts.night):
                 path = gguf_path(opts.models_dir, model, quant)
@@ -341,19 +424,7 @@ def run_bench(runner: Runner, opts: BenchOptions) -> int:
     if runner.dry_run:
         return 0
 
-    temps = [e["train"].get("gpu_during_train", {}).get("temp_c_max") for e in capacity.values()]
-    temps = [t for t in temps if t is not None]
-    gpu_entry: dict[str, Any] = {"power_limit_w": None, "temp_c_at_85pct_power": None}
-    if gpus:
-        g = gpus[0]
-        gpu_entry = {
-            "power_limit_w": limit_applied or g["power_limit_w"],
-            "temp_c_at_85pct_power": max(temps) if (limit_applied and temps) else None,
-            "name": g["name"],
-            "default_limit_w": g["power_default_limit_w"],
-            "limit_applied_for_bench": bool(limit_applied),
-            "temp_c_max_during_train": max(temps) if temps else None,
-        }
+    gpu_entry = gpu_summary(gpus, capacity, limit_applied)
     version = runner.llama_version(gpu=not opts.cpu_tiny)
     found = version.get("commit")
     if not found:
@@ -400,6 +471,39 @@ def run_bench(runner: Runner, opts: BenchOptions) -> int:
         + (f" (not measured yet: {', '.join(missing)})" if missing and not opts.cpu_tiny else "")
     )
     return 0
+
+
+def gpu_summary(
+    gpus: list[dict[str, Any]], capacity: dict[str, Any], limit_applied: float | None
+) -> dict[str, Any]:
+    """The gpu section. temp_c_at_85pct_power is the soak's end temperature (the maximum
+    of its last minute) under the 85% limit, never a short run's maximum; without a soak
+    under the limit it stays null and temp_c_max_short_runs says what the short runs saw."""
+    if not gpus:
+        return {"power_limit_w": None, "temp_c_at_85pct_power": None}
+    g = gpus[0]
+    trains = [e["train"].get("gpu_during_train") or {} for e in capacity.values()]
+    # the short measured runs only: a soaked train phase counts up to its soak
+    short = [
+        t["soak"].get("temp_c_max_before") if t.get("soak") else t.get("temp_c_max") for t in trains
+    ]
+    short = [s for s in short if s is not None]
+    soaks = [t["soak"] for t in trains if (t.get("soak") or {}).get("temp_c_end") is not None]
+    soak = soaks[-1] if soaks else None
+    mem = [t["memory_used_mib_max"] for t in trains if t.get("memory_used_mib_max") is not None]
+    entry: dict[str, Any] = {
+        "power_limit_w": limit_applied or g["power_limit_w"],
+        "temp_c_at_85pct_power": soak["temp_c_end"] if (limit_applied and soak) else None,
+        "name": g["name"],
+        "memory_total_mib": g.get("memory_total_mib"),
+        "default_limit_w": g["power_default_limit_w"],
+        "limit_applied_for_bench": bool(limit_applied),
+        "temp_c_max_short_runs": max(short) if short else None,
+        "memory_used_mib_max_nvidia_smi": max(mem) if mem else None,
+    }
+    if soak:
+        entry["temp_soak"] = soak
+    return entry
 
 
 def _gpu_module(runner: Runner) -> Any:

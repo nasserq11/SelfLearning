@@ -10,6 +10,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -80,12 +81,52 @@ def set_power_limit(index: int, watts: float) -> None:
     )
 
 
+SAMPLE_QUERY = "temperature.gpu,power.draw,memory.used"
+
+
+@dataclass(frozen=True)
+class Sample:
+    unix: float  # wall clock (the trainer's container shares it), to match the soak window
+    temp_c: float | None
+    power_w: float | None
+    memory_used_mib: float | None
+
+
+def parse_sample(line: str, unix: float) -> Sample | None:
+    """One line of `nvidia-smi --query-gpu=<SAMPLE_QUERY> --format=csv,noheader,nounits`."""
+    parts = line.split(",")
+    if len(parts) != 3:
+        return None
+    temp, power, mem = (_num(p) for p in parts)
+    return Sample(unix=unix, temp_c=temp, power_w=power, memory_used_mib=mem)
+
+
+def soak_temperature(
+    samples: list[Sample], started: float, ended: float, tail_s: float = 60.0
+) -> dict[str, Any]:
+    """The temperature over a soak window: the maximum of its last tail_s seconds (steady
+    state) and of its first 30 s (for the rise)."""
+    window = [s for s in samples if started <= s.unix <= ended and s.temp_c is not None]
+    end = [s.temp_c for s in window if s.unix >= ended - tail_s and s.temp_c is not None]
+    start = [s.temp_c for s in window if s.unix <= started + 30.0 and s.temp_c is not None]
+    before = [s.temp_c for s in samples if s.unix < started and s.temp_c is not None]
+    return {
+        "temp_c_end": max(end) if end else None,
+        "temp_c_start": max(start) if start else None,
+        "temp_c_max_before": max(before) if before else None,  # the short measured runs
+        "window_s": round(ended - started, 1),
+        "tail_s": tail_s,
+        "samples": len(window),
+    }
+
+
 @dataclass
 class TempSampler:
-    """Samples temperature and power draw once a second while a workload runs."""
+    """Samples temperature, power draw and memory in use once a second while a workload
+    runs. memory.used is the device-level cross-check of the bench's peak_vram_mib."""
 
     index: int = 0
-    samples: list[tuple[float | None, float | None]] = field(default_factory=list)
+    samples: list[Sample] = field(default_factory=list)
     _proc: subprocess.Popen[str] | None = None
     _thread: threading.Thread | None = None
 
@@ -94,7 +135,7 @@ class TempSampler:
         if shutil.which("nvidia-smi") is None:
             return
         self._proc = subprocess.Popen(
-            ["nvidia-smi", "-i", str(self.index), "--query-gpu=temperature.gpu,power.draw",
+            ["nvidia-smi", "-i", str(self.index), f"--query-gpu={SAMPLE_QUERY}",
              "--format=csv,noheader,nounits", "-lms", "1000"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )  # fmt: skip
@@ -105,9 +146,9 @@ class TempSampler:
         if self._proc is None or self._proc.stdout is None:
             return
         for line in self._proc.stdout:
-            parts = line.split(",")
-            if len(parts) == 2:
-                self.samples.append((_num(parts[0]), _num(parts[1])))
+            sample = parse_sample(line, time.time())
+            if sample is not None:
+                self.samples.append(sample)
 
     def stop(self) -> dict[str, Any]:
         if self._proc is not None:
@@ -115,10 +156,12 @@ class TempSampler:
             self._proc.wait(timeout=10)
         if self._thread is not None:
             self._thread.join(timeout=10)
-        temps = [t for t, _ in self.samples if t is not None]
-        power = [p for _, p in self.samples if p is not None]
+        temps = [s.temp_c for s in self.samples if s.temp_c is not None]
+        power = [s.power_w for s in self.samples if s.power_w is not None]
+        mem = [s.memory_used_mib for s in self.samples if s.memory_used_mib is not None]
         return {
             "samples": len(self.samples),
             "temp_c_max": max(temps) if temps else None,
             "power_w_max": max(power) if power else None,
+            "memory_used_mib_max": max(mem) if mem else None,
         }

@@ -1,0 +1,19 @@
+[Unit]
+Description=SelfLearning: the brain opens no connections over Tailscale (nftables table inet sl_tailscale_guard)
+Documentation=file:///etc/selflearning/sl-tailscale-guard.nft
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target tailscaled.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/selflearning/sl-tailscale-guard.nft
+ExecReload=/usr/sbin/nft -f /etc/selflearning/sl-tailscale-guard.nft
+# No ExecStop on purpose: stopping this unit must not open the path.
+
+[Install]
+WantedBy=multi-user.target
+# tailscaled does not start without the guard (fail closed).
+RequiredBy=tailscaled.service

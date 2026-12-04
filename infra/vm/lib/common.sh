@@ -284,9 +284,28 @@ EOF
 	sl_run systemctl restart nut-monitor
 }
 
-# Tailscale from its apt repository; logs to Tailscale switched off.
+# The brain's guard: nftables drops every NEW connection that would leave through
+# tailscale0, so the brain only answers your devices and never reaches the
+# governor or another tailnet device over Tailscale (files/sl-tailscale-guard.nft).
+# Loaded at boot before tailscaled, which requires it. Harmless without Tailscale.
+sl_setup_tailscale_guard() {
+	local here
+	here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+	sl_apt_install nftables
+	sl_run install -d -m 0755 /etc/selflearning
+	sl_run install -m 0644 "$here/files/sl-tailscale-guard.nft" /etc/selflearning/sl-tailscale-guard.nft
+	sl_run install -m 0644 "$here/files/sl-tailscale-guard.service" /etc/systemd/system/sl-tailscale-guard.service
+	sl_run systemctl daemon-reload
+	sl_run systemctl enable sl-tailscale-guard.service
+	sl_run systemctl restart sl-tailscale-guard.service
+}
+
+# Tailscale from its apt repository; logs to Tailscale switched off. The VM joins
+# as a TAGGED device (tag:sl-brain / tag:sl-governor): the tailnet policy, which you
+# write first (infra/proxmox/README.md, Tailscale), decides who reaches it, and a
+# tagged device's key does not expire.
 sl_setup_tailscale() {
-	local hostname="$1" authkey_file="$2" os codename
+	local hostname="$1" authkey_file="$2" tag="$3" os codename
 	os="$(sl_os_id)"
 	codename="$(sl_os_codename)"
 	# Tailscale's key is not pinned here (not verifiable from the build box);
@@ -306,9 +325,74 @@ EOF
 	sl_run systemctl enable tailscaled
 	sl_run systemctl restart tailscaled
 	if [[ -n "$authkey_file" ]]; then
-		sl_run tailscale up --auth-key="file:$authkey_file" --hostname="$hostname" --accept-dns=false --ssh=false
+		sl_run tailscale up --auth-key="file:$authkey_file" --hostname="$hostname" --advertise-tags="$tag" \
+			--accept-dns=false --ssh=false
 	else
-		sl_info "Tailscale installed. Join your tailnet with: sudo tailscale up --hostname=$hostname --accept-dns=false"
-		sl_info "Then restrict it with tailnet ACLs so only your own devices reach this VM (README, Tailscale)."
+		sl_info "Tailscale installed. Write the tailnet policy first (tagOwners for $tag, no allow-all rule:"
+		sl_info "infra/proxmox/README.md, Tailscale), then join as a tagged device:"
+		sl_info "  sudo tailscale up --hostname=$hostname --advertise-tags=$tag --accept-dns=false --ssh=false"
+	fi
+}
+
+# Self-check of Tailscale: logged in, joined with the expected tag, and (probe=1,
+# the brain) a new connection to another tailnet device is refused inside this VM.
+sl_check_tailscale() {
+	local tag="$1" probe="$2" out state tagged tags verdict ip name
+	sl_have tailscale || return 0
+	out="$(python3 -I - "$tag" "$probe" <<'PY' 2>&1 || true
+import json, socket, subprocess, sys
+
+want, probe = sys.argv[1], sys.argv[2] == "1"
+try:
+    raw = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=20).stdout
+    st = json.loads(raw or "{}")
+except (OSError, ValueError, subprocess.SubprocessError):
+    st = {}
+print("STATE", st.get("BackendState") or "unknown")
+tags = (st.get("Self") or {}).get("Tags") or []
+print("TAG", "yes" if want in tags else "no", ",".join(tags) or "-")
+if probe:
+    peers = list((st.get("Peer") or {}).values())
+    # The governor first: it is the device the brain must never reach.
+    peers.sort(key=lambda p: 0 if "tag:sl-governor" in (p.get("Tags") or []) else 1)
+    for peer in peers:
+        for ip in peer.get("TailscaleIPs") or []:
+            if ":" in ip:
+                continue
+            name = peer.get("HostName") or ip
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.sendto(b"sl-tailscale-guard-probe", (ip, 9))
+            except PermissionError:
+                print("PROBE blocked", ip, name)
+            except OSError as exc:
+                print("PROBE error", ip, name, exc)
+            else:
+                print("PROBE open", ip, name)
+            finally:
+                s.close()
+            sys.exit(0)
+    print("PROBE none")
+PY
+)"
+	state="$(awk '$1 == "STATE" {print $2}' <<<"$out")"
+	if [[ "$state" != Running ]]; then
+		sl_skip "Tailscale installed, not logged in (${state:-unknown}): write the tailnet policy, then sudo tailscale up --advertise-tags=$tag ..."
+		return 0
+	fi
+	read -r _ tagged tags < <(grep '^TAG ' <<<"$out") || true
+	if [[ "$tagged" == yes ]]; then
+		sl_pass "Tailscale connected as $tag"
+	else
+		sl_fail "Tailscale connected but not tagged $tag (tags: ${tags:--}); the tailnet policy cannot fence it in (README, Tailscale)"
+	fi
+	if [[ "$probe" == 1 ]]; then
+		read -r _ verdict ip name < <(grep '^PROBE ' <<<"$out") || true
+		case "$verdict" in
+		blocked) sl_pass "Tailscale guard: a new connection to $name ($ip) is refused inside this VM" ;;
+		none) sl_skip "Tailscale guard: no other tailnet device to test against (join the governor, then --check-only)" ;;
+		open) sl_fail "Tailscale guard: this VM could open a connection to $name ($ip): systemctl status sl-tailscale-guard" ;;
+		*) sl_fail "Tailscale guard: the test against ${name:-a tailnet device} did not run (${ip:-no address}): $(grep '^PROBE ' <<<"$out")" ;;
+		esac
 	fi
 }

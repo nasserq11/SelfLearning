@@ -9,6 +9,8 @@
 # host, so VRAM and compute capability come from nvidia-smi in the brain VM:
 # --vm fills vram_mib, compute_capability, bf16, lora_dtype and tier and keeps
 # everything else from the host run. psu_watts is yours to fill in by hand.
+# A GPU below compute capability 7.5 (older than Turing) ends the run with exit
+# status 3: the images have no kernels for it (infra/versions.lock [python.images]).
 set -euo pipefail
 
 SL_KIT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +32,8 @@ Usage: $(basename -- "$0") --host|--vm [options]
 
 Run as root for the full report (dmidecode and lspci -vv need root).
 Nothing is sent anywhere; disk serial numbers are not recorded.
+Exit status: 0 done; 2 usage error or missing tool; 3 the GPU is older than the
+images support (compute capability below 7.5): the file is written, but stop there.
 EOF
 }
 

@@ -1,8 +1,20 @@
-"""A tiny random Llama with a locally trained SentencePiece tokenizer (nothing downloaded).
+"""Tiny random test models with a locally trained SentencePiece tokenizer (nothing downloaded).
 
-Used by the cloud smoke test and `brainctl bench --cpu-tiny` (docs/PLAN.md, section 14).
-The tokenizer is a SentencePiece BPE model (tokenizer.model), so convert_hf_to_gguf.py
-takes its SentencePiece path and needs no BPE pre-tokenizer hash.
+Two architectures (TinySpec.arch):
+
+- "llama": a tiny Llama, used by the cloud smoke test and `brainctl bench --cpu-tiny`
+  (docs/PLAN.md, section 14). convert_hf_to_gguf.py takes its SentencePiece path.
+- "qwen3.5": the Qwen3.5 path of section 14: a Qwen3_5ForConditionalGeneration checkpoint
+  laid out like the real ones (model.language_model.* plus a tiny vision tower, which the
+  trainer loads as Qwen3_5ForCausalLM), with 3 Gated-DeltaNet (linear-attention) layers and 1
+  full-attention layer, and fewer key heads than value heads (2 vs 4), so the converters'
+  V-head reordering runs. The config declares one MTP layer as the real checkpoints do (the
+  pinned converter requires the key); the tiny checkpoint has no MTP weights. Its base GGUF
+  is converted with trainer/spm_convert.py, because the pinned Qwen3.5 converter accepts only
+  Qwen's BPE vocabulary; the tensor layout is the converter's own.
+
+The tokenizer is a SentencePiece BPE model (tokenizer.model), so the SentencePiece path
+needs no BPE pre-tokenizer hash.
 
 To keep Hugging Face and llama.cpp tokenisation identical, the prefix space is off
 everywhere: SentencePiece add_dummy_prefix=False, the HF tokenizer add_prefix_space=False,
@@ -54,8 +66,12 @@ _WORD_TEXT = (
 _WORDS = tuple(_WORD_TEXT.split())
 
 
+ARCHS = ("llama", "qwen3.5")
+
+
 @dataclass(frozen=True)
 class TinySpec:
+    arch: str = "llama"
     vocab_size: int = 400
     hidden_size: int = 64
     intermediate_size: int = 128
@@ -66,6 +82,25 @@ class TinySpec:
     initializer_range: float = 0.02
     seed: int = 0
     chat_template: bool = True
+    # qwen3.5 only: Gated-DeltaNet heads (fewer key than value heads) and head sizes
+    head_dim: int = 16
+    linear_num_key_heads: int = 2
+    linear_num_value_heads: int = 4
+    linear_head_dim: int = 16
+
+    @classmethod
+    def qwen35(cls, seed: int = 0, chat_template: bool = True) -> TinySpec:
+        """3 linear-attention layers and 1 full-attention layer (the real 3:1 pattern)."""
+        return cls(arch="qwen3.5", num_hidden_layers=4, seed=seed, chat_template=chat_template)
+
+    @property
+    def kind(self) -> str:
+        return f"tiny-random-{self.arch}"
+
+
+def qwen35_layer_types(n_layers: int) -> list[str]:
+    """Qwen3.5's pattern: every 4th layer is full attention, the rest Gated-DeltaNet."""
+    return ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(n_layers)]
 
 
 def corpus_lines(seed: int) -> list[str]:
@@ -129,6 +164,8 @@ def build_tiny_model(
 ) -> Path:
     """Build (or reuse) the tiny model in out_dir; returns out_dir."""
     spec = spec or TinySpec()
+    if spec.arch not in ARCHS:
+        raise ValueError(f"unknown tiny architecture {spec.arch!r}; use one of {ARCHS}")
     out = Path(out_dir)
     manifest_path = out / MANIFEST
     if manifest_path.is_file() and not force:
@@ -142,7 +179,7 @@ def build_tiny_model(
     work.mkdir()
 
     import torch
-    from transformers import LlamaConfig, LlamaForCausalLM, LlamaTokenizer
+    from transformers import LlamaTokenizer
 
     sp_model = _train_tokenizer(work, spec)
     shutil.copyfile(sp_model, work / "tokenizer.model")
@@ -176,6 +213,39 @@ def build_tiny_model(
     cfg_path.write_text(json.dumps(tok_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     vocab = len(tokenizer)
+    torch.manual_seed(spec.seed)
+    if spec.arch == "llama":
+        model = _llama(spec, vocab, tokenizer)
+    else:
+        model = _qwen35(spec, vocab, tokenizer)
+    model = model.to(torch.float32)
+    model.save_pretrained(str(out), safe_serialization=True)
+    if spec.arch == "qwen3.5":
+        # The real checkpoints declare one MTP layer; the pinned converter requires the key
+        # for Qwen3_5ForConditionalGeneration (transformers does not build MTP weights).
+        cfg_file = out / "config.json"
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        cfg["text_config"]["mtp_num_hidden_layers"] = 1
+        cfg_file.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    shutil.rmtree(work)
+
+    manifest: dict[str, Any] = {
+        "kind": spec.kind,
+        "note": "random weights and a locally trained tokenizer; for plumbing tests only",
+        "spec": asdict(spec),
+        "vocab_size": vocab,
+        "parameters": sum(p.numel() for p in model.parameters()),
+        "files": {
+            p.name: _sha256(p) for p in sorted(out.iterdir()) if p.is_file() and p.name != MANIFEST
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def _llama(spec: TinySpec, vocab: int, tokenizer: Any) -> Any:
+    from transformers import LlamaConfig, LlamaForCausalLM
+
     config = LlamaConfig(
         vocab_size=vocab,
         hidden_size=spec.hidden_size,
@@ -191,20 +261,61 @@ def build_tiny_model(
         eos_token_id=tokenizer.eos_token_id,
         pad_token_id=None,
     )
-    torch.manual_seed(spec.seed)
-    model = LlamaForCausalLM(config).to(torch.float32)
-    model.save_pretrained(str(out), safe_serialization=True)
-    shutil.rmtree(work)
+    return LlamaForCausalLM(config)
 
-    manifest: dict[str, Any] = {
-        "kind": "tiny-random-llama",
-        "note": "random weights and a locally trained tokenizer; for plumbing tests only",
-        "spec": asdict(spec),
+
+def _qwen35(spec: TinySpec, vocab: int, tokenizer: Any) -> Any:
+    """A Qwen3_5ForConditionalGeneration like the real checkpoints, scaled down."""
+    from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+
+    rotary = 0.25  # Qwen3.5's partial rotary factor; head_dim 16 -> 4 rotary dims
+    text = {
         "vocab_size": vocab,
-        "parameters": sum(p.numel() for p in model.parameters()),
-        "files": {
-            p.name: _sha256(p) for p in sorted(out.iterdir()) if p.is_file() and p.name != MANIFEST
+        "hidden_size": spec.hidden_size,
+        "intermediate_size": spec.intermediate_size,
+        "num_hidden_layers": spec.num_hidden_layers,
+        "layer_types": qwen35_layer_types(spec.num_hidden_layers),
+        "num_attention_heads": spec.num_attention_heads,
+        "num_key_value_heads": spec.num_key_value_heads,
+        "head_dim": spec.head_dim,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": spec.linear_head_dim,
+        "linear_value_head_dim": spec.linear_head_dim,
+        "linear_num_key_heads": spec.linear_num_key_heads,
+        "linear_num_value_heads": spec.linear_num_value_heads,
+        "max_position_embeddings": spec.max_position_embeddings,
+        "initializer_range": spec.initializer_range,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": True,
+        "bos_token_id": tokenizer.bos_token_id,
+        "eos_token_id": tokenizer.eos_token_id,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": 10_000_000.0,
+            "partial_rotary_factor": rotary,
+            "mrope_section": [1, 1, 0],
+            "mrope_interleaved": True,
         },
     }
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return out
+    vision = {
+        "depth": 1,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_heads": 2,
+        "out_hidden_size": spec.hidden_size,
+        "num_position_embeddings": 16,
+        "patch_size": 4,
+        "spatial_merge_size": 2,
+        "temporal_patch_size": 2,
+    }
+    unused = vocab - 1  # images and video never reach the tiny model
+    config = Qwen3_5Config(
+        text_config=text,
+        vision_config=vision,
+        tie_word_embeddings=True,
+        image_token_id=unused,
+        video_token_id=unused,
+        vision_start_token_id=unused,
+        vision_end_token_id=unused,
+    )
+    return Qwen3_5ForConditionalGeneration(config)

@@ -11,8 +11,10 @@
 # 3. ZFS ARC limit 3 GiB (zfs_arc_max) with zfs_arc_min 1 GiB, applied now and
 #    at boot (/etc/modprobe.d/zfs.conf, initramfs rebuilt: root is on ZFS).
 # 4. chrony on the host serves time to the brain and governor VMs on the LAN.
-# 5. Installs sl-kill and sl-fw into /usr/local/sbin, and writes
-#    /etc/selflearning/proxmox.env with the detected LAN settings if missing.
+# 5. Installs sl-kill and sl-fw into /usr/local/sbin, with sl-fw's units that
+#    close update windows (sl-fw-reconcile.timer every 10 min, sl-fw-boot.service
+#    at boot), and writes /etc/selflearning/proxmox.env with the detected LAN
+#    settings if missing (SL_LAN_DNS: the host's own resolver).
 set -euo pipefail
 
 SL_KIT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -137,6 +139,8 @@ sl_run systemctl restart chrony
 # --- 5. tools and site config ---------------------------------------------------------------
 sl_run install -m 0755 "$SL_KIT_DIR/sl-kill" /usr/local/sbin/sl-kill
 sl_run install -m 0755 "$SL_KIT_DIR/sl-fw" /usr/local/sbin/sl-fw
+# Update windows close on time even across a reboot or a failed close.
+sl_run /usr/local/sbin/sl-fw install-units
 sl_run install -d -m 0755 /etc/selflearning
 if [[ -f "$SL_SITE_ENV" ]]; then
 	sl_info "$SL_SITE_ENV exists: left as it is"

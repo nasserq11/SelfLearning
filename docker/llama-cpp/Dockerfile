@@ -114,8 +114,10 @@ RUN cmake -S . -B build \
 #   120  Blackwell: RTX 50xx (ggml rewrites it to 120a for the FP4 tensor-core path;
 #        CUDA 12.8 is the first toolkit that knows it)
 # The PTX of 75 lets newer non-consumer cards (for example an A100, 8.0) run after a JIT
-# compile on first start. Pascal (61) and Volta (70) cards are not covered: if the
-# inventory reports one, add its number here (CUDA 12.8 still supports both). Fewer
+# compile on first start. Pascal (61) and Volta (70) cards are not covered, and neither
+# are they by the trainer images (torch 2.14.1 for CUDA 13.0 starts at 7.5), so
+# inventory.sh --vm stops on them; adding 61 or 70 here (CUDA 12.8 still supports both)
+# is part of the recorded toolchain decision docs/M0-RUNBOOK.md step 12 describes. Fewer
 # architectures build faster; the build is heavy (allow 30-60 min on 12-16 vCPUs, and
 # about 3 GB of RAM per job: docker/build.sh sets BUILD_JOBS from free memory).
 # GCC 14 as host compiler matches upstream's own CUDA image at this commit.

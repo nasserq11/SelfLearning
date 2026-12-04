@@ -11,7 +11,9 @@
 #  1. updates, qemu-guest-agent, the full generic kernel (all modules)
 #  2. chrony, with the Proxmox host as the time source
 #  3. data disks by serial (created by create-brain-vm.sh), mounted under
-#     /srv/selflearning; blank disks are formatted only with --format-disks
+#     /srv/selflearning, and the Docker disk (sl-docker) under /var/lib/docker and
+#     /var/lib/containerd, before Docker is installed; blank disks are formatted
+#     only with --format-disks
 #  4. NVIDIA driver R580+ from Ubuntu: the "-server" (data-center) branch,
 #     headless with precompiled, signed kernel modules (ubuntu-drivers --gpgpu).
 #     Open kernel modules for Turing and newer (NVIDIA's default since R560
@@ -26,7 +28,10 @@
 #     (pinned, installed by hash from PyPI into /opt/sl-uv), the repo's uv.lock
 #     environment without the dev tools (pydantic, PyYAML; no torch) in
 #     <repo>/.venv, and /usr/local/bin/{uv,brainctl}. Run it as: sudo brainctl ...
-#  8. optional: NUT client (UPS events), Tailscale
+#  8. the Tailscale guard (always): nftables drops every new connection leaving
+#     through tailscale0, so the brain only answers your devices and never reaches
+#     the governor or other tailnet devices over Tailscale; tailscaled requires it.
+#     Optional: NUT client (UPS events), Tailscale joined as tag:sl-brain
 #  9. self-check with PASS/FAIL lines (exit 1 if anything failed)
 set -euo pipefail
 
@@ -36,6 +41,8 @@ SL_VM_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 SRV=/srv/selflearning
 ETC=/etc/selflearning
+# The sl-docker disk; /var/lib/docker and /var/lib/containerd are bind mounts into it.
+DOCKER_DISK=/var/lib/sl-docker-disk
 FORMAT_DISKS=0
 DRIVER=auto
 DRIVER_BRANCH=580
@@ -64,7 +71,7 @@ usage() {
 Usage: sudo $(basename -- "$0") [options]
 
   --format-disks            format BLANK data disks (sl-pg, sl-pgbr, sl-models, sl-corpus,
-                            sl-zim); disks that already hold data are never touched
+                            sl-zim, sl-docker); disks that already hold data are never touched
   --ntp-server IP           the Proxmox host's LAN address (the only NTP the firewall allows)
   --driver auto|open|proprietary   NVIDIA kernel modules (default: auto, by GPU generation)
   --driver-branch N         NVIDIA branch, 580 or newer (default: $DRIVER_BRANCH)
@@ -148,6 +155,29 @@ phase_base() {
 	sl_run systemctl enable --now qemu-guest-agent
 }
 
+# --- 1b. no automatic upgrades on the brain -----------------------------------------
+# Ubuntu's cloud image installs security updates by itself (unattended-upgrades), and
+# NVIDIA driver updates arrive that way too. The new libraries then no longer match the
+# loaded kernel module ("Driver/library version mismatch") and every CUDA program fails
+# until a reboot. Holding only the driver packages is worse: a kernel update would come
+# without its matching precompiled NVIDIA module. So the brain changes packages only by
+# hand, all together, in an update window: apt-get full-upgrade, reboot, --check-only,
+# the smoke test (and from M4 the golden run), as for any toolchain change.
+phase_no_auto_upgrades() {
+	sl_write_file /etc/apt/apt.conf.d/52selflearning-no-auto-upgrades 0644 <<'EOF'
+// SelfLearning (infra/vm/bootstrap-brain.sh): no automatic upgrades on the brain.
+// A driver update without a reboot breaks CUDA until the next boot, and every
+// toolchain change gets a smoke test. Update by hand in an update window:
+//   sudo apt-get update && sudo apt-get full-upgrade && sudo reboot
+//   sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --check-only
+//   sudo brainctl smoke-test --model qwen3.5-2b
+// This file sorts after 20auto-upgrades, so its value wins.
+APT::Periodic::Unattended-Upgrade "0";
+EOF
+	sl_run systemctl disable --now apt-daily-upgrade.timer ||
+		sl_warn "could not disable apt-daily-upgrade.timer (the apt setting above already stops automatic upgrades)"
+}
+
 # --- 3. data disks -------------------------------------------------------------------
 declare -A DISK_MOUNT=(
 	[sl-pg]="$SRV/data/postgres"
@@ -155,8 +185,9 @@ declare -A DISK_MOUNT=(
 	[sl-models]="$SRV/models"
 	[sl-corpus]="$SRV/.disk-corpus"
 	[sl-zim]="$SRV/zim"
+	[sl-docker]="$DOCKER_DISK"
 )
-DISK_ORDER=(sl-pg sl-pgbr sl-models sl-corpus sl-zim)
+DISK_ORDER=(sl-pg sl-pgbr sl-models sl-corpus sl-zim sl-docker)
 
 disk_by_serial() {
 	local serial="$1" dev
@@ -232,6 +263,33 @@ phase_disks() {
 			if [[ "$SL_DRY_RUN" == 1 ]] || ! mountpoint -q "$SRV/$sub"; then
 				sl_run mount "$SRV/$sub"
 			fi
+		done
+	fi
+	# Docker and containerd keep their data on their own disk (sl-docker), bind-mounted at
+	# their default paths before Docker is installed. With Docker 29's containerd image
+	# store (the default on a fresh install) images live in /var/lib/containerd, apart
+	# from Docker's data root, so both move.
+	if [[ "$SL_DRY_RUN" == 1 ]] || mountpoint -q "$DOCKER_DISK"; then
+		local d
+		for d in docker containerd; do
+			if [[ "$SL_DRY_RUN" != 1 ]] && ! mountpoint -q "/var/lib/$d" && [[ -n "$(ls -A "/var/lib/$d" 2>/dev/null)" ]]; then
+				sl_warn "/var/lib/$d already holds data on the system disk: not moved. To move it: systemctl stop docker.socket docker containerd; cp -a /var/lib/$d/. $DOCKER_DISK/$d/; empty /var/lib/$d; re-run this script"
+				continue
+			fi
+			sl_run mkdir -p "$DOCKER_DISK/$d"
+			guard_mountpoint "/var/lib/$d"
+			fstab_add "$DOCKER_DISK/$d /var/lib/$d none bind,nofail,x-systemd.requires-mounts-for=$DOCKER_DISK 0 0" "/var/lib/$d"
+			if [[ "$SL_DRY_RUN" == 1 ]] || ! mountpoint -q "/var/lib/$d"; then
+				sl_run mount "/var/lib/$d"
+			fi
+		done
+		# Never start them without their disk: they would fill the system disk instead.
+		for d in docker containerd; do
+			sl_write_file "/etc/systemd/system/$d.service.d/selflearning-storage.conf" 0644 <<'EOF'
+[Unit]
+# SelfLearning (infra/vm/bootstrap-brain.sh): images and build cache live on the sl-docker disk.
+RequiresMountsFor=/var/lib/docker /var/lib/containerd
+EOF
 		done
 	fi
 	sl_run systemctl daemon-reload
@@ -387,7 +445,7 @@ phase_brainctl() {
 
 # --- 9. self-check -------------------------------------------------------------------------
 self_check() {
-	local v name pm ctk f bad
+	local v name pm ctk f bad kmod ulib
 	if name="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)" && [[ -n "$name" ]]; then
 		sl_pass "nvidia-smi in the VM: $name"
 	else
@@ -395,6 +453,23 @@ self_check() {
 	fi
 	v="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 || true)"
 	if [[ -n "$v" ]] && sl_version_ge "$v" 580; then sl_pass "NVIDIA driver $v (R580+)"; else sl_fail "NVIDIA driver '${v:-none}' (want R580+)"; fi
+	# The loaded kernel module and the installed user-space libraries must be one version;
+	# they differ after a driver update without a reboot.
+	kmod="$(grep -oE '[0-9]{3}\.[0-9]+(\.[0-9]+)?' /proc/driver/nvidia/version 2>/dev/null | head -n1 || true)"
+	ulib="$(find /usr/lib/x86_64-linux-gnu -maxdepth 1 -name 'libnvidia-ml.so.*.*' -printf '%f\n' 2>/dev/null |
+		sed 's/^libnvidia-ml\.so\.//' | sort -V | tail -n1 || true)"
+	if [[ -z "$kmod" ]]; then
+		sl_fail "NVIDIA kernel module not loaded (/proc/driver/nvidia/version missing): reboot, then --check-only"
+	elif [[ "$kmod" == "$ulib" ]]; then
+		sl_pass "NVIDIA kernel module and libraries match ($kmod)"
+	else
+		sl_fail "NVIDIA kernel module $kmod but libraries ${ulib:-missing}: the driver changed without a reboot; reboot, then --check-only"
+	fi
+	if apt-config dump 2>/dev/null | grep -q '^APT::Periodic::Unattended-Upgrade "0";'; then
+		sl_pass "no automatic upgrades (driver and kernel change only in your update windows)"
+	else
+		sl_fail "automatic upgrades are on: a driver update would break CUDA until a reboot (re-run this script)"
+	fi
 	pm="$(nvidia-smi --query-gpu=persistence_mode --format=csv,noheader 2>/dev/null | head -n1 || true)"
 	if [[ "$pm" == Enabled ]]; then sl_pass "persistence mode on (nvidia-persistenced)"; else sl_fail "persistence mode '${pm:-unknown}' (systemctl status nvidia-persistenced)"; fi
 	sl_check_docker
@@ -423,6 +498,13 @@ self_check() {
 			if mountpoint -q "${DISK_MOUNT[$v]}"; then sl_pass "disk $v mounted on ${DISK_MOUNT[$v]}"; else sl_fail "disk $v not mounted on ${DISK_MOUNT[$v]} (--format-disks?)"; fi
 		fi
 	done
+	if [[ -z "$(disk_by_serial sl-docker)" ]]; then
+		sl_fail "no sl-docker disk: Docker's images would fill the system disk (on the host: qm set 101 --scsi6 local-zfs:200,iothread=1,discard=on,ssd=1,serial=sl-docker,backup=0, then re-run with --format-disks)"
+	elif mountpoint -q /var/lib/docker && mountpoint -q /var/lib/containerd; then
+		sl_pass "Docker and containerd data on the sl-docker disk ($(df -h --output=avail "$DOCKER_DISK" 2>/dev/null | tail -n1 | tr -d ' ') free)"
+	else
+		sl_fail "/var/lib/docker or /var/lib/containerd is not on the sl-docker disk (see the warnings of the last run)"
+	fi
 	bad=0
 	[[ "$(stat -c %a "$ETC/secrets" 2>/dev/null)" == 700 ]] || bad=1
 	for v in "${LLAMA_SERVERS[@]}"; do
@@ -430,9 +512,12 @@ self_check() {
 		[[ -s "$f" && "$(stat -c %a "$f")" == 600 ]] || bad=1
 	done
 	if ((bad)); then sl_fail "secrets in $ETC/secrets (0700, keys 0600)"; else sl_pass "secrets in $ETC/secrets (0700, ${#LLAMA_SERVERS[@]} llama-server keys 0600)"; fi
-	if sl_have tailscale; then
-		if tailscale status >/dev/null 2>&1; then sl_pass "Tailscale connected"; else sl_skip "Tailscale installed, not logged in (sudo tailscale up ...)"; fi
+	if nft list table inet sl_tailscale_guard >/dev/null 2>&1 && systemctl is-enabled --quiet sl-tailscale-guard.service 2>/dev/null; then
+		sl_pass "Tailscale guard loaded and enabled (no new connections out through tailscale0)"
+	else
+		sl_fail "Tailscale guard: table inet sl_tailscale_guard not loaded or sl-tailscale-guard.service not enabled"
 	fi
+	sl_check_tailscale tag:sl-brain 1
 	if [[ -f "$REPO_DIR/uv.lock" ]]; then
 		sl_check "brainctl ($REPO_DIR/.venv, uv $UV_VERSION): brainctl versions" /usr/local/bin/brainctl versions
 	fi
@@ -446,6 +531,7 @@ self_check() {
 
 if ((!CHECK_ONLY)); then
 	phase_base
+	phase_no_auto_upgrades
 	sl_setup_chrony "$NTP_SERVER" "$([[ -n "$NTP_SERVER" ]] && echo 0 || echo 1)"
 	phase_disks
 	phase_dirs
@@ -454,7 +540,9 @@ if ((!CHECK_ONLY)); then
 	phase_docker
 	phase_brainctl
 	if [[ -n "$NUT_SERVER" ]]; then sl_setup_nut_client "$NUT_SERVER" "$NUT_PWFILE"; fi
-	if ((WITH_TAILSCALE)); then sl_setup_tailscale sl-brain "$TS_AUTHKEY_FILE"; fi
+	# Always, so it is in place before Tailscale (tailscaled requires it).
+	sl_setup_tailscale_guard
+	if ((WITH_TAILSCALE)); then sl_setup_tailscale sl-brain "$TS_AUTHKEY_FILE" tag:sl-brain; fi
 fi
 if [[ "$SL_DRY_RUN" == 1 ]]; then
 	sl_info "dry run: nothing changed"

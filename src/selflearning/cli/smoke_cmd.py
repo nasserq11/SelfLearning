@@ -7,6 +7,8 @@
               API key in a 0600 file, on a free port bound to 127.0.0.1
   4. check    (this machine): re-read GET /lora-adapters, map the id by path, greedy
               completions with the complete lora list at scale 1.0 and 0.0
+  5. pin      the converters' commit and `llama-server --version` of the binary or image
+              that served the test must both be the pinned commit (else the run fails)
 
 If the run used the Unsloth image and failed, it is repeated once in the plain PEFT/TRL
 image (docs/design/build_order.md, M0); both reports are kept.
@@ -15,6 +17,7 @@ image (docs/design/build_order.md, M0); both reports are kept.
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import json
 import time
 from pathlib import Path
@@ -154,8 +157,34 @@ def run_once(runner: Runner, opts: SmokeOptions, flavor: str) -> tuple[bool, dic
     if isinstance(timings, dict) and timings.get("server_start") is None:
         timings["server_start"] = report["server_start_s_by_runner"]
     report["runner"] = runner.kind
+    if report.get("phases", {}).get("check"):
+        check_pin(runner, opts, report)
     (workdir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return rc == 0 and bool(report.get("passed")), report
+
+
+def check_pin(runner: Runner, opts: SmokeOptions, report: dict[str, Any]) -> None:
+    """The converters' commit and the commit of the llama-server binary (or image) that
+    served the test must both be the pin; otherwise the test proved nothing about the build
+    the brain serves with, and it fails. An unreadable commit gives a loud warning."""
+    trainer_report = importlib.import_module("trainer.report")
+    trainer_smoke = importlib.import_module("trainer.smoke")
+    version = runner.llama_version(gpu=opts.gpu_server)
+    converter = ((report.get("phases") or {}).get("convert") or {}).get("llama_cpp_commit")
+    pins = trainer_report.pin_status(opts.expected_commit, converter, version.get("commit"))
+    pins["server_version"] = version.get("raw")
+    report["llama_cpp"] = pins
+    report["llama_cpp_matches_pin"] = pins["matches"]
+    if pins["matches"] is False:
+        report["passed"] = False
+        report["verdict"] = trainer_smoke.not_pinned_verdict(pins)
+        runner.out(f"ERROR: {report['verdict']}")
+    elif pins["matches"] is None:
+        runner.out(
+            "WARNING: could not confirm that the converters and llama-server are the pinned "
+            f"llama.cpp (pin {pins['pin']}, converters {pins['converter_commit']}, "
+            f"llama-server {pins['server_commit']}: {version.get('raw')})"
+        )
 
 
 def smoke_test(runner: Runner, opts: SmokeOptions) -> int:

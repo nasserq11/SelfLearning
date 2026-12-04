@@ -11,7 +11,13 @@
 # compile", and only then turns the firewall on. Every replaced file is backed
 # up first, and a timer restores the previous state after --rollback-after
 # seconds (default 300) unless you run --confirm once a NEW SSH session and
-# the web UI show that you can still get in.
+# the web UI show that you can still get in. The timer is a real, enabled
+# systemd unit (sl-fw-rollback.timer): if the host reboots before --confirm,
+# the rollback runs --rollback-after seconds after the boot (a power cycle
+# is the way out when you are locked out without a console).
+# /var/lib/selflearning/firewall/state records
+# pending, confirmed, rolled-back or aborted, so --confirm tells you if the
+# rollback already ran.
 #
 # Before running it: bootstrap the VMs (they need the internet once), give the
 # brain and governor fixed LAN addresses (SL_BRAIN_LAN / SL_GOVERNOR_LAN in
@@ -26,7 +32,14 @@ SL_KIT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 . "$SL_KIT_DIR/defaults.env"
 sl_load_site_config
 
-FW_DIR="${SL_PVE_FW_DIR:-/etc/pve/firewall}"
+PVE_ETC="${SL_PVE_ETC:-/etc/pve}"
+FW_DIR="${SL_PVE_FW_DIR:-$PVE_ETC/firewall}"
+# pending | confirmed | rolled-back | aborted, the run timestamp and when.
+FW_STATE_DIR="${SL_FW_APPLY_STATE_DIR:-/var/lib/selflearning/firewall}"
+FW_STATE="$FW_STATE_DIR/state"
+UNIT_DIR="${SL_FW_UNIT_DIR:-/etc/systemd/system}"
+SL_FW_BIN="${SL_FW_INSTALLED:-/usr/local/sbin/sl-fw}"
+RB_UNIT=sl-fw-rollback
 ACTION=show
 ROLLBACK_AFTER=300
 BRAIN_LAN_IP=""
@@ -39,7 +52,8 @@ Usage: $(basename -- "$0") [--apply|--confirm|--rollback] [options]
 
   (default)              render and show the files; change nothing
   --apply                install (staged enable + automatic rollback timer)
-  --confirm              keep the new firewall: cancel the rollback timer
+  --confirm              keep the new firewall: cancel the rollback timer (fails, and
+                         says so, if the rollback already ran)
   --rollback             restore the files from before the last --apply now
   --yes                  do not ask for confirmation in --apply
   --rollback-after SEC   seconds before the automatic rollback (default: $ROLLBACK_AFTER)
@@ -87,26 +101,71 @@ while (($#)); do
 	shift
 done
 
+# --- state of the last --apply, and the rollback timer --------------------------------
+ST_WORD="" ST_RUN="" ST_WHEN=""
+read_state() {
+	ST_WORD="" ST_RUN="" ST_WHEN=""
+	if [[ -r "$FW_STATE" ]]; then
+		read -r ST_WORD ST_RUN ST_WHEN <"$FW_STATE" || true
+	fi
+}
+write_state() { # write_state WORD RUN_TS
+	mkdir -p -- "$FW_STATE_DIR"
+	printf '%s %s %s\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$FW_STATE"
+}
+firewall_on() {
+	[[ -r "$FW_DIR/cluster.fw" ]] && grep -qE '^enable:[[:space:]]*1' "$FW_DIR/cluster.fw"
+}
+on_off() { if firewall_on; then echo ON; else echo OFF; fi; }
+# Stop and remove the rollback timer and service (no error if they do not exist).
+disarm_rollback() {
+	systemctl disable --now "$RB_UNIT.timer" >/dev/null 2>&1 || true
+	rm -f -- "$UNIT_DIR/$RB_UNIT.timer" "$UNIT_DIR/$RB_UNIT.service"
+	systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
 case "$ACTION" in
 confirm)
 	sl_require_root
-	if systemctl list-timers --all --no-legend 'sl-fw-rollback-*' 2>/dev/null | grep -q .; then
-		systemctl stop 'sl-fw-rollback-*.timer'
-		sl_info "rollback cancelled: the firewall stays on"
-	else
-		sl_info "no rollback pending"
-	fi
-	exit 0
+	read_state
+	case "$ST_WORD" in
+	pending)
+		disarm_rollback
+		write_state confirmed "$ST_RUN"
+		if firewall_on; then
+			sl_info "rollback cancelled: the firewall of run $ST_RUN stays ON"
+			exit 0
+		fi
+		sl_die "rollback cancelled, but $FW_DIR/cluster.fw does not say 'enable: 1': the datacenter firewall is OFF. Run --apply again."
+		;;
+	rolled-back)
+		sl_die "too late: the rollback already ran at $ST_WHEN (its timer, or --rollback). The firewall is back to its state before run $ST_RUN (datacenter firewall now $(on_off); OFF after a first install). Run --apply again and --confirm within $((ROLLBACK_AFTER / 60)) minutes."
+		;;
+	aborted)
+		sl_die "the last --apply (run $ST_RUN) stopped at the compile check at $ST_WHEN and changed nothing (datacenter firewall $(on_off)). Fix the problem it printed and run --apply again."
+		;;
+	confirmed)
+		sl_info "nothing pending: run $ST_RUN was confirmed at $ST_WHEN; the datacenter firewall is $(on_off)"
+		firewall_on || exit 1
+		exit 0
+		;;
+	*)
+		sl_die "no --apply on record (nothing to confirm); the datacenter firewall is $(on_off). Install it with --apply."
+		;;
+	esac
 	;;
 rollback)
 	sl_require_root
 	sl_require_pve
-	systemctl stop 'sl-fw-rollback-*.timer' 2>/dev/null || true
 	if [[ -e "$SL_BACKUP_ROOT/sl-fw-rollback-latest.sh" ]]; then
+		# The script restores the files, records rolled-back and removes the timer.
 		/bin/sh "$SL_BACKUP_ROOT/sl-fw-rollback-latest.sh"
-		sl_info "restored the firewall files from before the last --apply"
+		sl_info "restored the firewall files from before the last --apply (datacenter firewall now $(on_off))"
 	else
+		disarm_rollback
 		pvesh set /cluster/firewall/options --enable 0
+		read_state
+		write_state rolled-back "${ST_RUN:-none}"
 		sl_info "datacenter firewall switched OFF (VM and host rules no longer apply)"
 	fi
 	exit 0
@@ -190,7 +249,7 @@ render() {
 NODE="$(sl_node)"
 declare -A TARGET=(
 	[cluster]="$FW_DIR/cluster.fw"
-	[host]="/etc/pve/nodes/$NODE/host.fw"
+	[host]="$PVE_ETC/nodes/$NODE/host.fw"
 	[brain]="$FW_DIR/$SL_BRAIN_VMID.fw"
 	[governor]="$FW_DIR/$SL_GOVERNOR_VMID.fw"
 	[sandbox]="$FW_DIR/$SL_SANDBOX_VMID.fw"
@@ -217,6 +276,10 @@ fi
 # --- apply -------------------------------------------------------------------------
 sl_require_root
 sl_require_pve
+read_state
+if [[ "$ST_WORD" == pending ]]; then
+	sl_die "the last --apply (run $ST_RUN, $ST_WHEN) is not confirmed yet: run --confirm (keep it) or --rollback (undo it) first"
+fi
 for f in "${ORDER[@]}"; do
 	t="${TARGET[$f]}"
 	# Proxmox rewrites these files when rules are toggled (header comments go,
@@ -229,52 +292,110 @@ sl_info "local_network as Proxmox sees it (your own access to the web UI and SSH
 pve-firewall localnet 2>/dev/null | sed 's/^/    /' || true
 sl_confirm yes "This installs the Proxmox firewall for the host and the three VMs. Keep a second SSH session or a console open."
 
-# 1. write everything; on a first install the datacenter firewall stays off
+# 1. back up every file this run may replace, before anything changes
 was_on=0
-if [[ -r "${TARGET[cluster]}" ]] && grep -qE '^enable:[[:space:]]*1' "${TARGET[cluster]}"; then was_on=1; fi
+if firewall_on; then was_on=1; fi
 declare -A EXISTED=()
 for f in "${ORDER[@]}"; do
-	if [[ -e "${TARGET[$f]}" ]]; then EXISTED[$f]=1; fi
+	if [[ -e "${TARGET[$f]}" ]]; then
+		EXISTED[$f]=1
+		sl_backup "${TARGET[$f]}"
+	fi
 done
+
+# 2. a rollback script that puts back exactly what was there before this run,
+# records it for --confirm and removes its own timer. It retries for 5 minutes
+# if /etc/pve is not writable yet (right after a boot).
+rb="$SL_BACKUP_ROOT/$SL_RUN_TS/sl-fw-rollback.sh"
+mkdir -p -- "$(dirname -- "$rb")"
+{
+	echo "#!/bin/sh"
+	echo "# SelfLearning: undo setup-firewall.sh run $SL_RUN_TS: put back the files from before it."
+	echo "# Run by $RB_UNIT.timer unless 'setup-firewall.sh --confirm' cancels it; or by hand: sh $rb"
+	echo "restore() {"
+	echo "	rc=0"
+	for f in "${ORDER[@]}"; do
+		t="${TARGET[$f]}"
+		if [[ -n "${EXISTED[$f]-}" ]]; then
+			printf "\tcat '%s' > '%s' || rc=1\n" "$SL_BACKUP_ROOT/$SL_RUN_TS$t" "$t"
+		else
+			printf "\trm -f '%s' || rc=1\n" "$t"
+		fi
+	done
+	echo "	return \$rc"
+	echo "}"
+	cat <<EOF
+n=0
+until restore; do
+	n=\$((n + 1))
+	if [ "\$n" -ge 10 ]; then
+		logger -t sl-fw 'firewall rollback of run $SL_RUN_TS FAILED (is /etc/pve mounted?)'
+		echo 'SelfLearning firewall: rollback FAILED; at a console: pve-firewall stop' >&2
+		exit 1
+	fi
+	sleep 30
+done
+logger -t sl-fw 'firewall rolled back to the state before run $SL_RUN_TS'
+mkdir -p '$FW_STATE_DIR'
+echo "rolled-back $SL_RUN_TS \$(date -u +%Y-%m-%dT%H:%M:%SZ)" > '$FW_STATE'
+systemctl disable --now $RB_UNIT.timer >/dev/null 2>&1 || true
+rm -f '$UNIT_DIR/$RB_UNIT.timer' '$UNIT_DIR/$RB_UNIT.service'
+systemctl daemon-reload >/dev/null 2>&1 || true
+echo 'SelfLearning firewall: back to the state before run $SL_RUN_TS'
+EOF
+} >"$rb"
+chmod 700 "$rb"
+ln -sfn "$rb" "$SL_BACKUP_ROOT/sl-fw-rollback-latest.sh"
+
+# 3. arm the rollback before anything changes. A real (not transient) timer,
+# enabled, so it is armed again at boot: OnActiveSec counts from the timer's
+# start, which after a reboot is the boot. (Not OnBootSec: a timer started
+# after its OnBootSec= time fires at once, systemd.timer(5).)
+sl_write_file "$UNIT_DIR/$RB_UNIT.service" 0644 <<EOF
+[Unit]
+Description=SelfLearning: roll the Proxmox firewall back to before setup-firewall.sh run $SL_RUN_TS
+Wants=pve-cluster.service
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh $rb
+TimeoutStartSec=15min
+EOF
+sl_write_file "$UNIT_DIR/$RB_UNIT.timer" 0644 <<EOF
+[Unit]
+Description=SelfLearning: firewall rollback unless setup-firewall.sh --confirm (run $SL_RUN_TS)
+
+[Timer]
+OnActiveSec=${ROLLBACK_AFTER}s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable "$RB_UNIT.timer"
+systemctl restart "$RB_UNIT.timer"
+write_state pending "$SL_RUN_TS"
+
+# 4. write everything; on a first install the datacenter firewall stays off
 FW_ENABLE=$was_on
 for f in "${ORDER[@]}"; do
 	render "$SL_KIT_DIR/firewall/$f.fw.in" | sl_write_file "${TARGET[$f]}" 0640
 done
 
-# 2. a rollback script that puts back exactly what was there before this run
-rb="$SL_BACKUP_ROOT/$SL_RUN_TS/sl-fw-rollback.sh"
-mkdir -p -- "$(dirname -- "$rb")"
-{
-	echo "#!/bin/sh"
-	echo "# SelfLearning: undo setup-firewall.sh run $SL_RUN_TS"
-	for f in "${ORDER[@]}"; do
-		t="${TARGET[$f]}"
-		b="$SL_BACKUP_ROOT/$SL_RUN_TS$t"
-		if [[ -f "$b" ]]; then
-			printf "cat '%s' > '%s'\n" "$b" "$t"
-		elif [[ -z "${EXISTED[$f]-}" ]]; then
-			printf "rm -f '%s'\n" "$t"
-		fi
-	done
-	echo "logger -t sl-fw 'firewall rolled back to the state before run $SL_RUN_TS'"
-} >"$rb"
-chmod 700 "$rb"
-ln -sfn "$rb" "$SL_BACKUP_ROOT/sl-fw-rollback-latest.sh"
-systemctl stop 'sl-fw-rollback-*.timer' 2>/dev/null || true
-systemd-run --quiet --unit "sl-fw-rollback-$SL_RUN_TS" --on-active="${ROLLBACK_AFTER}s" \
-	--timer-property=RemainAfterElapse=no /bin/sh "$rb"
-
-# 3. compile check: a warning about a rule means that rule would be silently dropped
+# 5. compile check: a warning about a rule means that rule would be silently dropped
 check="$(pve-firewall compile 2>&1 >/dev/null || true)"
 if grep -qiE '\(line [0-9]+\)|warn|error|unable|invalid|no such' <<<"$check"; then
 	printf '%s\n' "$check" >&2
 	sl_warn "pve-firewall reported problems; restoring the previous files"
-	systemctl stop "sl-fw-rollback-$SL_RUN_TS.timer" 2>/dev/null || true
-	/bin/sh "$rb"
+	/bin/sh "$rb" || true
+	disarm_rollback
+	write_state aborted "$SL_RUN_TS"
 	sl_die "nothing changed in the end; fix the template or settings and run again"
 fi
 
-# 4. switch on (first install). Written directly: a second sl_write_file
+# 6. switch on (first install). Written directly: a second sl_write_file
 # would replace the backup of the original file with the interim version.
 if ((!was_on)); then
 	# shellcheck disable=SC2034
@@ -283,11 +404,13 @@ if ((!was_on)); then
 	sl_info "datacenter firewall switched on"
 fi
 
-# 5. keep the Tailscale / ntfy.sh address sets fresh
-if [[ ! -x /usr/local/sbin/sl-fw ]] || ! cmp -s "$SL_KIT_DIR/sl-fw" /usr/local/sbin/sl-fw; then
-	install -m 0755 "$SL_KIT_DIR/sl-fw" /usr/local/sbin/sl-fw
+# 7. sl-fw and its units (windows close on time, also across a reboot), and the
+# hourly refresh of the Tailscale / ntfy.sh address sets
+if [[ ! -x "$SL_FW_BIN" ]] || ! cmp -s "$SL_KIT_DIR/sl-fw" "$SL_FW_BIN"; then
+	install -D -m 0755 "$SL_KIT_DIR/sl-fw" "$SL_FW_BIN"
 fi
-sl_write_file /etc/systemd/system/sl-fw-sync.service 0644 <<'EOF'
+"$SL_FW_BIN" install-units || sl_warn "sl-fw install-units failed: update windows would not close after a reboot (run it again)"
+sl_write_file "$UNIT_DIR/sl-fw-sync.service" 0644 <<EOF
 [Unit]
 Description=SelfLearning: refresh Tailscale and ntfy.sh addresses in the Proxmox firewall
 After=network-online.target pve-cluster.service
@@ -295,9 +418,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/sl-fw sync
+ExecStart=$SL_FW_BIN sync
 EOF
-sl_write_file /etc/systemd/system/sl-fw-sync.timer 0644 <<'EOF'
+sl_write_file "$UNIT_DIR/sl-fw-sync.timer" 0644 <<'EOF'
 [Unit]
 Description=SelfLearning: hourly refresh of the firewall address sets
 
@@ -311,7 +434,7 @@ WantedBy=timers.target
 EOF
 systemctl daemon-reload
 systemctl enable --now sl-fw-sync.timer
-/usr/local/sbin/sl-fw sync || sl_warn "sl-fw sync failed; Tailscale may not connect until it succeeds (systemctl status sl-fw-sync)"
+"$SL_FW_BIN" sync || sl_warn "sl-fw sync failed; Tailscale may not connect until it succeeds (systemctl status sl-fw-sync)"
 
 cat <<EOF
 
@@ -319,5 +442,9 @@ The firewall is ON. In $ROLLBACK_AFTER s the previous state comes back unless yo
   1. Open a NEW SSH session to this host and reload the web UI (https://$SL_HOST_LAN_IP:8006).
   2. If both work:   $SL_KIT_DIR/setup-firewall.sh --confirm
   3. If not, wait, or roll back now:   sh $rb
+Locked out with no console? Wait $((ROLLBACK_AFTER / 60)) minutes, or power-cycle the PC: until you confirm,
+the rollback also runs $((ROLLBACK_AFTER / 60)) minutes after every boot (sl-fw-rollback.timer is enabled).
+At a console: sh $SL_BACKUP_ROOT/sl-fw-rollback-latest.sh   (or "pve-firewall stop", which drops every
+Proxmox firewall rule until the service starts again).
 Check the rules: pve-firewall status; iptables-save | less; Datacenter > Firewall in the web UI.
 EOF

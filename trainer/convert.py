@@ -1,7 +1,11 @@
 """Conversion with the pinned llama.cpp tools (one commit for serving and conversion).
 
-- adapters: convert_lora_to_gguf.py --base <local HF dir> --outtype f16 (the HF dir only
-  provides config.json; the base weights are not read);
+- adapters (convert_adapter): convert_lora_to_gguf.py --base <local HF dir> --outtype f16
+  (the HF dir only provides config.json; the base weights are not read), then the adapter is
+  fitted to the served base GGUF (trainer/lora_fuse.py): the pinned base converter fuses
+  Qwen3.5's in_proj_qkv + in_proj_z and in_proj_b + in_proj_a, the LoRA converter does not,
+  so those LoRA pairs are fused exactly, and every pair is checked against the base by name
+  and shape. Always convert adapters through convert_adapter, never with the bare command;
 - bases: convert_hf_to_gguf.py <HF dir> --outtype f16|q8_0, then llama-quantize if a
   k-quant is wanted.
 
@@ -18,6 +22,7 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from .llama import tail
 
@@ -78,10 +83,18 @@ def base_command(
     *,
     outtype: str = "f16",
     python: str | None = None,
+    spm_vocab: bool = False,
 ) -> list[str]:
+    """convert_hf_to_gguf.py; spm_vocab (tiny test models only) runs it through
+    trainer.spm_convert, which takes the vocabulary from tokenizer.model."""
+    script = (
+        ["-m", "trainer.spm_convert", str(llama_cpp_dir)]
+        if spm_vocab
+        else [str(llama_cpp_dir / "convert_hf_to_gguf.py")]
+    )
     return [
         python or sys.executable,
-        str(llama_cpp_dir / "convert_hf_to_gguf.py"),
+        *script,
         str(hf_dir),
         "--outtype", outtype,
         "--outfile", str(out_file),
@@ -114,3 +127,47 @@ def run_logged(cmd: Sequence[str], log_path: Path, *, timeout_s: float = 7200.0)
             f"log tail:\n{tail(log_path)}"
         )
     return seconds
+
+
+def unfitted_path(out_file: Path) -> Path:
+    """Where convert_lora_to_gguf.py writes before the adapter is fitted to the base."""
+    return out_file.with_name(out_file.name.removesuffix(".gguf") + ".unfitted.gguf")
+
+
+def convert_adapter(
+    llama_cpp_dir: Path,
+    adapter_dir: Path,
+    base_hf_dir: Path,
+    base_gguf: Path,
+    out_file: Path,
+    log_path: Path,
+    *,
+    python: str | None = None,
+) -> dict[str, Any]:
+    """PEFT adapter -> f16 GGUF that the served base GGUF accepts (see the module docstring).
+
+    Returns the command, the seconds of both steps and the fit summary. On a mismatch the
+    converter's output stays next to out_file (<name>.unfitted.gguf) for diagnosis.
+    """
+    from .lora_fuse import AdapterBaseMismatch, fit_to_base
+
+    raw = unfitted_path(out_file)
+    cmd = lora_command(llama_cpp_dir, adapter_dir, base_hf_dir, raw, outtype="f16", python=python)
+    convert_s = run_logged(cmd, log_path)
+    started = time.perf_counter()
+    try:
+        fit = fit_to_base(raw, base_gguf, out_file, llama_cpp_dir=llama_cpp_dir)
+    except AdapterBaseMismatch as exc:
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"\nfit to {base_gguf} FAILED:\n{exc}\n")
+        raise ConversionError(f"the adapter does not fit the base GGUF: {exc}") from exc
+    fit_s = time.perf_counter() - started
+    raw.unlink(missing_ok=True)
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write(f"\nfitted to {base_gguf}: {fit}\n")
+    return {
+        "command": " ".join(cmd),
+        "convert_s": round(convert_s, 3),
+        "fit_s": round(fit_s, 3),
+        "fit": fit,
+    }

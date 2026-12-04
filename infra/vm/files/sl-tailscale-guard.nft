@@ -1,0 +1,30 @@
+#!/usr/sbin/nft -f
+# SelfLearning: the brain never opens a connection over Tailscale.
+# Installed to /etc/selflearning/sl-tailscale-guard.nft by infra/vm/bootstrap-brain.sh and
+# loaded by sl-tailscale-guard.service before tailscaled starts (tailscaled requires it).
+#
+# Your own devices reach face and eeg over Tailscale and the brain answers them (replies
+# pass by connection tracking). A NEW connection leaving through tailscale0 is dropped,
+# whether the VM itself or a container (forwarded) opens it: the brain cannot reach the
+# governor (approval page, ntfy, SSH) or any other device on your tailnet over Tailscale,
+# whatever the tailnet policy says. The tailnet policy (infra/proxmox/README.md, Tailscale)
+# enforces the same from outside. Tailscale's own traffic (WireGuard over UDP, DERP and the
+# control plane over HTTPS) leaves through the LAN NIC and is not affected. This file only
+# replaces its own table; Docker's and tailscaled's rules are left alone.
+
+table inet sl_tailscale_guard
+delete table inet sl_tailscale_guard
+
+table inet sl_tailscale_guard {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oifname "tailscale0" ct state new limit rate 6/minute log prefix "sl-ts-guard drop: " level info
+		oifname "tailscale0" ct state new drop
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		oifname "tailscale0" ct state new limit rate 6/minute log prefix "sl-ts-guard forward drop: " level info
+		oifname "tailscale0" ct state new drop
+	}
+}

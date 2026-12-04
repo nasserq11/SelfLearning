@@ -84,6 +84,32 @@ def commit_matches(found: str | None, pinned: str | None) -> bool | None:
     return pinned.startswith(found) or found.startswith(pinned)
 
 
+def pin_status(
+    pinned: str | None, converter_commit: str | None, server_commit: str | None
+) -> dict[str, Any]:
+    """Did the converters AND the llama-server that served the test come from the pin?
+
+    matches: False if either differs from the pin, True only if both are known and match,
+    None if either is unknown (no pin, or no commit readable).
+    """
+    converter = commit_matches(converter_commit, pinned)
+    server = commit_matches(server_commit, pinned)
+    if converter is False or server is False:
+        matches: bool | None = False
+    elif converter is None or server is None:
+        matches = None
+    else:
+        matches = True
+    return {
+        "pin": pinned,
+        "converter_commit": converter_commit,
+        "server_commit": server_commit,
+        "converter_matches_pin": converter,
+        "server_matches_pin": server,
+        "matches": matches,
+    }
+
+
 def read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 

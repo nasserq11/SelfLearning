@@ -6,12 +6,21 @@
 #   sl-fw relay on|off          iPhone relay: governor -> ntfy.sh over HTTPS
 #   sl-fw lan-face on|off       face and eeg reachable from the LAN (else Tailscale only)
 #   sl-fw sync                  refresh the Tailscale and ntfy.sh address sets
+#   sl-fw reconcile [--boot]    close every window that is past its time (systemd runs it)
+#   sl-fw install-units         install the systemd units that close windows (idempotent)
 #   sl-fw status
 #
 # An update window enables the VM's rules tagged "sl:window" (HTTP/HTTPS out,
 # for apt and image pulls) and, for the sandbox, plugs in its update uplink
-# (net1 link_down=0). Every window closes by itself after --minutes.
-# Self-contained: needs pvesh, qm, python3 and systemd-run on the Proxmox host.
+# (net1 link_down=0). Every window closes by itself:
+#   - its deadline is written to /var/lib/selflearning/sl-fw/ before anything opens,
+#   - a timer armed before anything opens closes it on time,
+#   - sl-fw-reconcile.timer (every 10 min) closes any window that is past its
+#     deadline, that a failed close left open, or that was opened outside sl-fw
+#     (ticked in the web UI),
+#   - sl-fw-boot.service closes every window at boot, before the VMs start
+#     (the timer does not survive a reboot).
+# Self-contained: needs pvesh, qm, python3, systemctl and systemd-run on the Proxmox host.
 set -euo pipefail
 
 SL_BRAIN_VMID=101
@@ -19,6 +28,10 @@ SL_GOVERNOR_VMID=102
 SL_SANDBOX_VMID=103
 SITE_ENV="${SL_SITE_ENV:-/etc/selflearning/proxmox.env}"
 LOG="${SL_FW_LOG:-/var/log/sl-fw.log}"
+STATE_DIR="${SL_FW_STATE_DIR:-/var/lib/selflearning/sl-fw}"
+PVE_ETC="${SL_PVE_ETC:-/etc/pve}"
+UNIT_DIR="${SL_FW_UNIT_DIR:-/etc/systemd/system}"
+INSTALLED="${SL_FW_INSTALLED:-/usr/local/sbin/sl-fw}"
 if [[ -r "$SITE_ENV" ]]; then
 	# shellcheck source=/dev/null
 	. "$SITE_ENV"
@@ -26,9 +39,10 @@ fi
 SELF="$(readlink -f -- "$0")"
 NODE="${SL_NODE:-$(hostname -s 2>/dev/null || hostname)}"
 DRY=0
+ALL_VMS=(brain governor sandbox)
 
 usage() {
-	sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'
+	sed -n '2,23p' "$SELF" | sed 's/^# \{0,1\}//'
 	echo "Options: --dry-run (print the changes only). Log: $LOG"
 }
 
@@ -52,6 +66,15 @@ run() {
 	"$@"
 }
 
+# Like run, but silent; for steps whose failure does not matter.
+run_quiet() {
+	if ((DRY)); then
+		printf '[dry-run] %s\n' "$*" >&2
+		return 0
+	fi
+	"$@" >/dev/null 2>&1
+}
+
 vmid_of() {
 	case "$1" in
 	brain) echo "$SL_BRAIN_VMID" ;;
@@ -61,86 +84,391 @@ vmid_of() {
 	esac
 }
 
-# Positions of the VM's firewall rules whose comment starts with "sl:<tag>".
+# pmxcfs (/etc/pve) is mounted, so VM and firewall files can be read and written.
+pve_ready() { [[ -d "$PVE_ETC/nodes" ]]; }
+vm_exists() { [[ -e "$PVE_ETC/qemu-server/$1.conf" ]]; }
+have_pve() { command -v pvesh >/dev/null 2>&1 && command -v qm >/dev/null 2>&1; }
+
+boot_id() {
+	if [[ -n "${SL_FW_BOOT_ID:-}" ]]; then
+		echo "$SL_FW_BOOT_ID"
+	else
+		cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown
+	fi
+}
+
+fmt_time() { date -d "@$1" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "@$1"; }
+
+# One sl-fw at a time changes windows and rules (the closing timer, the
+# reconcile timer and you may run at the same moment).
+take_lock() {
+	((DRY)) && return 0
+	mkdir -p -- "$STATE_DIR"
+	exec 9>"$STATE_DIR/.lock"
+	flock -w 300 9 || die "another sl-fw has held $STATE_DIR/.lock for 5 minutes; try again"
+}
+
+# --- window records: /var/lib/selflearning/sl-fw/window-<vm> -----------------------
+# key=value lines (never sourced): deadline (epoch), opened (epoch), boot_id, by.
+
+# Prints "<deadline> <boot_id>" of a VM's window record, or nothing.
+window_record() {
+	local f="$STATE_DIR/window-$1" key value deadline="" boot=""
+	[[ -r "$f" ]] || return 0
+	while IFS='=' read -r key value; do
+		case "$key" in
+		deadline) deadline="$value" ;;
+		boot_id) boot="$value" ;;
+		esac
+	done <"$f"
+	[[ "$deadline" =~ ^[0-9]+$ ]] || deadline=0 # unreadable: treat as past its time
+	printf '%s %s\n' "$deadline" "${boot:-unknown}"
+}
+
+record_window() {
+	local vm="$1" deadline="$2" boot="${3:-}" tmp
+	[[ -n "$boot" ]] || boot="$(boot_id)"
+	if ((DRY)); then
+		printf '[dry-run] record %s: deadline %s\n' "$STATE_DIR/window-$vm" "$(fmt_time "$deadline")" >&2
+		return 0
+	fi
+	mkdir -p -- "$STATE_DIR" || return 1
+	tmp="$(mktemp "$STATE_DIR/.window-$vm.XXXXXX")" || return 1
+	if printf 'deadline=%s\nopened=%s\nboot_id=%s\nby=%s\n' "$deadline" "$(date +%s)" "$boot" \
+		"${SUDO_USER:-${USER:-root}}" >"$tmp" && mv -f -- "$tmp" "$STATE_DIR/window-$vm"; then
+		return 0
+	fi
+	rm -f -- "$tmp"
+	return 1
+}
+
+clear_record() {
+	if ((DRY)); then
+		[[ ! -e "$STATE_DIR/window-$1" ]] || printf '[dry-run] rm %s\n' "$STATE_DIR/window-$1" >&2
+		return 0
+	fi
+	rm -f -- "$STATE_DIR/window-$1"
+}
+
+# --- firewall rules and the sandbox uplink ---------------------------------------
+
+# "<pos> <enable>" of every rule of a VM whose comment starts with "sl:<tag>".
+# Fails if the rules cannot be read.
 tagged_positions() {
-	local vmid="$1" tag="$2"
-	pvesh get "/nodes/$NODE/qemu/$vmid/firewall/rules" --output-format json |
-		python3 -I -c '
+	local vmid="$1" tag="$2" json
+	json="$(pvesh get "/nodes/$NODE/qemu/$vmid/firewall/rules" --output-format json)" || return 1
+	python3 -I -c '
 import json, sys
 tag = "sl:" + sys.argv[1]
-for rule in json.load(sys.stdin):
+for rule in json.loads(sys.stdin.read() or "[]"):
     comment = (rule.get("comment") or "").strip()
     if comment == tag or comment.startswith(tag + " "):
         print(rule["pos"], rule.get("enable", 1))
-' "$tag"
+' "$tag" <<<"$json"
 }
 
 # Enable (1) or disable (0) every rule of a VM tagged sl:<tag>.
+# Returns 0 when done, 1 on an error, 2 when the VM has no such rules.
 set_tag() {
-	local vm="$1" tag="$2" want="$3" vmid pos enabled n=0
+	local vm="$1" tag="$2" want="$3" vmid listing pos enabled n=0 bad=0
 	vmid="$(vmid_of "$vm")"
 	if ((DRY)) && ! command -v pvesh >/dev/null 2>&1; then
 		run pvesh set "/nodes/$NODE/qemu/$vmid/firewall/rules/<pos of sl:$tag>" --enable "$want"
 		return 0
 	fi
+	if ! listing="$(tagged_positions "$vmid" "$tag")"; then
+		echo "sl-fw: cannot read the firewall rules of $vm ($vmid)" >&2
+		return 1
+	fi
 	while read -r pos enabled; do
 		[[ -n "$pos" ]] || continue
 		n=$((n + 1))
 		if [[ "$enabled" != "$want" ]]; then
-			run pvesh set "/nodes/$NODE/qemu/$vmid/firewall/rules/$pos" --enable "$want"
+			run pvesh set "/nodes/$NODE/qemu/$vmid/firewall/rules/$pos" --enable "$want" || bad=1
 		fi
-	done < <(tagged_positions "$vmid" "$tag")
-	if ((n == 0)); then
-		echo "sl-fw: $vm ($vmid) has no rules tagged sl:$tag; run infra/proxmox/setup-firewall.sh --apply first" >&2
+	done <<<"$listing"
+	((bad == 0)) || return 1
+	((n > 0)) || return 2
+	return 0
+}
+
+# Plug the sandbox's update uplink (net1) in (0) or out (1). --skiplock: a backup
+# (vzdump) holds the VM lock for a long time, and the link state does not touch
+# the disks. Only root may skip the lock.
+sandbox_link_down() {
+	local want="$1" conf net1 new
+	if ((DRY)) && ! command -v qm >/dev/null 2>&1; then
+		run qm set "$SL_SANDBOX_VMID" --skiplock 1 --net1 "<current net1>,link_down=$want"
+		return 0
+	fi
+	if ! conf="$(qm config "$SL_SANDBOX_VMID")"; then
+		echo "sl-fw: cannot read the sandbox's configuration (qm config $SL_SANDBOX_VMID)" >&2
 		return 1
+	fi
+	net1="$(sed -n 's/^net1: //p' <<<"$conf")"
+	if [[ -z "$net1" ]]; then
+		echo "sl-fw: the sandbox has no net1 (created with --no-uplink?)" >&2
+		return 0
+	fi
+	new="$(sed -E 's/,link_down=[01]//' <<<"$net1"),link_down=$want"
+	[[ "$new" != "$net1" ]] || return 0
+	run qm set "$SL_SANDBOX_VMID" --skiplock 1 --net1 "$new"
+}
+
+# 0 if a VM's window is open (a sl:window rule enabled, or the sandbox uplink
+# plugged in), 1 if it is closed, 2 if that cannot be read.
+window_is_open() {
+	local vm="$1" vmid listing conf
+	vmid="$(vmid_of "$vm")"
+	listing="$(tagged_positions "$vmid" window)" || return 2
+	if grep -q ' 1$' <<<"$listing"; then return 0; fi
+	if [[ "$vm" == sandbox ]]; then
+		conf="$(qm config "$vmid")" || return 2
+		if grep -q '^net1: ' <<<"$conf" && ! grep -q '^net1: .*link_down=1' <<<"$conf"; then return 0; fi
+	fi
+	return 1
+}
+
+# --- the safety net: systemd units ------------------------------------------------
+
+unit_text() {
+	case "$1" in
+	sl-fw-reconcile.service)
+		cat <<EOF
+[Unit]
+Description=SelfLearning: close update windows that are past their time (sl-fw reconcile)
+Wants=pve-cluster.service
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=$INSTALLED reconcile
+EOF
+		;;
+	sl-fw-reconcile.timer)
+		# OnActiveSec, not OnBootSec: a timer started after its OnBootSec= time
+		# fires at once (systemd.timer(5)); this one waits 5 min after it starts
+		# (at boot, or when installed), then runs every 10 min.
+		cat <<'EOF'
+[Unit]
+Description=SelfLearning: check the update windows every 10 minutes
+
+[Timer]
+OnActiveSec=5min
+OnUnitActiveSec=10min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
+EOF
+		;;
+	sl-fw-boot.service)
+		cat <<EOF
+[Unit]
+Description=SelfLearning: close every update window at boot, before the VMs start
+Wants=pve-cluster.service
+After=pve-cluster.service
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$INSTALLED reconcile --boot
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
+EOF
+		;;
+	esac
+}
+
+UNITS=(sl-fw-reconcile.service sl-fw-reconcile.timer sl-fw-boot.service)
+
+units_current() {
+	local u
+	[[ -x "$INSTALLED" ]] && cmp -s -- "$SELF" "$INSTALLED" || return 1
+	for u in "${UNITS[@]}"; do
+		[[ "$(cat "$UNIT_DIR/$u" 2>/dev/null)" == "$(unit_text "$u")" ]] || return 1
+	done
+	systemctl is-enabled --quiet sl-fw-reconcile.timer 2>/dev/null &&
+		systemctl is-active --quiet sl-fw-reconcile.timer 2>/dev/null &&
+		systemctl is-enabled --quiet sl-fw-boot.service 2>/dev/null
+}
+
+install_units() {
+	local u tmp
+	if ((DRY)); then
+		[[ "$SELF" == "$INSTALLED" ]] || printf '[dry-run] install -m 0755 %s %s\n' "$SELF" "$INSTALLED" >&2
+		for u in "${UNITS[@]}"; do
+			printf '[dry-run] write %s:\n' "$UNIT_DIR/$u" >&2
+			unit_text "$u" | sed 's/^/    | /' >&2
+		done
+		printf '[dry-run] systemctl daemon-reload; systemctl enable --now sl-fw-reconcile.timer; systemctl enable sl-fw-boot.service\n' >&2
+		return 0
+	fi
+	if [[ "$SELF" != "$INSTALLED" ]] && ! cmp -s -- "$SELF" "$INSTALLED"; then
+		install -D -m 0755 -- "$SELF" "$INSTALLED"
+	fi
+	for u in "${UNITS[@]}"; do
+		if [[ "$(cat "$UNIT_DIR/$u" 2>/dev/null)" != "$(unit_text "$u")" ]]; then
+			tmp="$(mktemp)"
+			unit_text "$u" >"$tmp"
+			install -D -m 0644 -- "$tmp" "$UNIT_DIR/$u"
+			rm -f -- "$tmp"
+		fi
+	done
+	systemctl daemon-reload
+	systemctl enable --now sl-fw-reconcile.timer
+	# Enabled only: starting it now would close every window.
+	systemctl enable sl-fw-boot.service
+	log "safety net installed: sl-fw-reconcile.timer (every 10 min) and sl-fw-boot.service (at boot)"
+}
+
+# --- windows ------------------------------------------------------------------------
+
+open_window() {
+	local vm="$1" minutes="$2" vmid unit deadline st rc=0
+	vmid="$(vmid_of "$vm")"
+	unit="sl-fw-window-$vm"
+	if ((!DRY)) && ! vm_exists "$vmid"; then
+		echo "sl-fw: VM $vmid ($vm) does not exist; nothing opened" >&2
+		return 1
+	fi
+	deadline=$(($(date +%s) + minutes * 60))
+	# 1. The deadline goes to disk first: whatever fails below, or a reboot,
+	#    sl-fw-reconcile.timer and sl-fw-boot.service still close the window.
+	if ! record_window "$vm" "$deadline"; then
+		echo "sl-fw: cannot write $STATE_DIR/window-$vm; $vm not opened" >&2
+		return 1
+	fi
+	# 2. The closing timer is armed before anything opens.
+	run_quiet systemctl stop "$unit.timer" || true
+	run_quiet systemctl reset-failed "$unit.timer" "$unit.service" || true
+	if ! run systemd-run --quiet --unit "$unit" --on-active="${minutes}m" --timer-property=RemainAfterElapse=no \
+		--setenv=SL_FW_FROM_TIMER=1 --description "SelfLearning: close the update window of $vm" \
+		"$INSTALLED" window close "$vm"; then
+		echo "sl-fw: could not arm the closing timer (systemd-run); $vm not opened" >&2
+		clear_record "$vm"
+		return 1
+	fi
+	# 3. Open.
+	st=0
+	set_tag "$vm" window 1 || st=$?
+	case "$st" in
+	1) rc=1 ;;
+	2) echo "sl-fw: (no window rules on $vm yet: before setup-firewall.sh its traffic is not filtered at all)" >&2 ;;
+	esac
+	if [[ "$vm" == sandbox ]]; then sandbox_link_down 0 || rc=1; fi
+	if ((rc)); then
+		log "window for $vm only PARTLY opened (messages above); it closes by $(fmt_time "$deadline")"
+		return 1
+	fi
+	log "window OPEN for $vm for $minutes min, until $(fmt_time "$deadline") (closes by itself; or: sl-fw window close $vm)"
+	if [[ "$vm" == sandbox ]]; then
+		echo "  in the sandbox: sudo sl-uplink up   (and sudo sl-uplink down when done)"
 	fi
 }
 
-# Plug the sandbox's update uplink (net1) in (0) or out (1).
-sandbox_link_down() {
-	local want="$1" net1 new
-	if ((DRY)) && ! command -v qm >/dev/null 2>&1; then
-		run qm set "$SL_SANDBOX_VMID" --net1 "<current net1>,link_down=$want"
+# Close one VM's window. Every step runs even if an earlier one failed. On a
+# failure the record is kept with its deadline in the past, so the next
+# sl-fw-reconcile.timer run (within 10 min) tries again.
+close_window() {
+	local vm="$1" why="${2:-}" vmid st rc=0 rec deadline boot
+	vmid="$(vmid_of "$vm")"
+	if ((!DRY)) && pve_ready && ! vm_exists "$vmid"; then
+		clear_record "$vm"
 		return 0
 	fi
-	net1="$(qm config "$SL_SANDBOX_VMID" | sed -n 's/^net1: //p')"
-	[[ -n "$net1" ]] || {
-		echo "sl-fw: the sandbox has no net1 (created with --no-uplink?)" >&2
+	if [[ "$vm" == sandbox ]]; then sandbox_link_down 1 || rc=1; fi
+	st=0
+	set_tag "$vm" window 0 || st=$?
+	((st != 1)) || rc=1
+	if [[ -z "${SL_FW_FROM_TIMER:-}" ]]; then
+		run_quiet systemctl stop "sl-fw-window-$vm.timer" || true
+	fi
+	if ((rc == 0)); then
+		clear_record "$vm"
+		log "window CLOSED for $vm${why:+ ($why)}"
 		return 0
-	}
-	new="$(sed -E 's/,link_down=[01]//' <<<"$net1"),link_down=$want"
-	[[ "$new" == "$net1" ]] || run qm set "$SL_SANDBOX_VMID" --net1 "$new"
+	fi
+	rec="$(window_record "$vm")"
+	read -r deadline boot <<<"${rec:-0 $(boot_id)}"
+	if ! record_window "$vm" 0 "$boot"; then
+		echo "sl-fw: could not mark $vm for a retry in $STATE_DIR" >&2
+	fi
+	log "window close FAILED for $vm${why:+ ($why)}: sl-fw-reconcile.timer retries within 10 min; check with: sl-fw status"
+	return 1
 }
 
 window() {
-	local action="$1" target="$2" minutes="$3" vms vm unit
-	if [[ "$target" == all ]]; then vms=(brain governor sandbox); else vms=("$target"); fi
-	for vm in "${vms[@]}"; do
-		vmid_of "$vm" >/dev/null
-		unit="sl-fw-window-$vm"
-		if [[ "$action" == open ]]; then
-			# Before setup-firewall.sh there are no rules to open (the firewall is
-			# off); the sandbox uplink is still plugged in for the bootstrap.
-			set_tag "$vm" window 1 || echo "sl-fw: (no window rules on $vm yet)" >&2
-			if [[ "$vm" == sandbox ]]; then sandbox_link_down 0; fi
-			run systemctl stop "$unit.timer" 2>/dev/null || true
-			run systemctl reset-failed "$unit.service" 2>/dev/null || true
-			run systemd-run --quiet --unit "$unit" --on-active="${minutes}m" --timer-property=RemainAfterElapse=no \
-				--description "SelfLearning: close the update window of $vm" "$SELF" window close "$vm"
-			log "window OPEN for $vm for $minutes min (closes by itself; or: sl-fw window close $vm)"
-			if [[ "$vm" == sandbox ]]; then
-				echo "  in the sandbox: sudo sl-uplink up   (and sudo sl-uplink down when done)"
+	local action="$1" target="$2" minutes="$3" vm rc=0
+	local -a vms
+	if [[ "$target" == all ]]; then vms=("${ALL_VMS[@]}"); else vms=("$target"); fi
+	for vm in "${vms[@]}"; do vmid_of "$vm" >/dev/null; done
+	if [[ "$action" == open ]]; then
+		if ((!DRY)) && ! units_current; then install_units; fi
+		for vm in "${vms[@]}"; do open_window "$vm" "$minutes" || rc=1; done
+	else
+		local why="closed by hand"
+		[[ -z "${SL_FW_FROM_TIMER:-}" ]] || why="time is up"
+		for vm in "${vms[@]}"; do close_window "$vm" "$why" || rc=1; done
+	fi
+	return "$rc"
+}
+
+# Close windows that should no longer be open: past their deadline, opened
+# before the last boot, or open without a record. With --boot: every window.
+reconcile() {
+	local at_boot="$1" vm vmid rec deadline rboot now cur why st rc=0
+	if ((DRY)) && ! have_pve; then
+		echo "sl-fw: (dry run without pvesh/qm: nothing to check here)" >&2
+		return 0
+	fi
+	if ! pve_ready; then
+		echo "sl-fw: $PVE_ETC is not mounted (is pve-cluster running?); nothing checked" >&2
+		return 1
+	fi
+	now="$(date +%s)"
+	cur="$(boot_id)"
+	for vm in "${ALL_VMS[@]}"; do
+		vmid="$(vmid_of "$vm")"
+		if ! vm_exists "$vmid"; then
+			clear_record "$vm"
+			continue
+		fi
+		why=""
+		rec="$(window_record "$vm")"
+		if [[ -n "$rec" ]]; then
+			read -r deadline rboot <<<"$rec"
+			if ((at_boot)); then
+				why="closed at boot: its timer does not survive a reboot"
+			elif [[ "$rboot" != "$cur" ]]; then
+				why="opened before the last reboot"
+			elif ((deadline == 0)); then
+				why="retrying a close that failed"
+			elif ((now >= deadline)); then
+				why="past its time ($(fmt_time "$deadline"))"
 			fi
 		else
-			if [[ "$vm" == sandbox ]]; then sandbox_link_down 1; fi
-			set_tag "$vm" window 0 || true
-			if [[ -z "${INVOCATION_ID:-}" ]]; then
-				run systemctl stop "$unit.timer" 2>/dev/null || true
+			st=0
+			window_is_open "$vm" || st=$?
+			if ((st == 0)); then
+				why="open without a deadline: opened outside sl-fw, e.g. in the web UI"
+				((!at_boot)) || why="closed at boot: open without a deadline"
+			elif ((st == 2)); then
+				echo "sl-fw: cannot read the state of $vm ($vmid)" >&2
+				rc=1
+				((!at_boot)) || why="closed at boot: state unreadable"
 			fi
-			log "window CLOSED for $vm"
 		fi
+		[[ -n "$why" ]] || continue
+		close_window "$vm" "$why" || rc=1
 	done
+	return "$rc"
 }
+
+# --- address sets -------------------------------------------------------------------
 
 sync_sets() {
 	local derp=""
@@ -254,15 +582,28 @@ else:
 PY
 }
 
+# --- status ---------------------------------------------------------------------------
+
 status() {
-	local vm vmid
-	for vm in brain governor sandbox; do
+	local vm vmid tagged t rec deadline rboot conf
+	for vm in "${ALL_VMS[@]}"; do
 		vmid="$(vmid_of "$vm")"
 		printf '%s (%s):' "$vm" "$vmid"
 		if tagged="$(tagged_positions "$vmid" window 2>/dev/null)" && [[ -n "$tagged" ]]; then
 			if grep -q ' 1$' <<<"$tagged"; then printf ' window OPEN'; else printf ' window closed'; fi
 		else
 			printf ' (no SelfLearning firewall rules)'
+		fi
+		rec="$(window_record "$vm")"
+		if [[ -n "$rec" ]]; then
+			read -r deadline rboot <<<"$rec"
+			if [[ "$rboot" != "$(boot_id)" ]]; then
+				printf ', opened before the last reboot (closing)'
+			elif ((deadline <= $(date +%s))); then
+				printf ', past its time (closing)'
+			else
+				printf ', closes at %s' "$(fmt_time "$deadline")"
+			fi
 		fi
 		if [[ "$vm" == governor ]] && t="$(tagged_positions "$vmid" ntfy-relay 2>/dev/null)" && [[ -n "$t" ]]; then
 			if grep -q ' 1$' <<<"$t"; then printf ', iPhone relay ON'; else printf ', iPhone relay off'; fi
@@ -271,10 +612,23 @@ status() {
 			if grep -q ' 1$' <<<"$t"; then printf ', face on LAN ON'; else printf ', face on LAN off'; fi
 		fi
 		if [[ "$vm" == sandbox ]]; then
-			if qm config "$vmid" 2>/dev/null | grep -q '^net1:.*link_down=1'; then printf ', uplink unplugged'; else printf ', uplink PLUGGED IN'; fi
+			if ! conf="$(qm config "$vmid" 2>/dev/null)"; then
+				printf ', uplink: unknown'
+			elif ! grep -q '^net1: ' <<<"$conf"; then
+				printf ', no uplink'
+			elif grep -q '^net1: .*link_down=1' <<<"$conf"; then
+				printf ', uplink unplugged'
+			else
+				printf ', uplink PLUGGED IN'
+			fi
 		fi
 		echo
 	done
+	if systemctl is-enabled --quiet sl-fw-reconcile.timer 2>/dev/null && systemctl is-enabled --quiet sl-fw-boot.service 2>/dev/null; then
+		echo "safety net: sl-fw-reconcile.timer and sl-fw-boot.service enabled"
+	else
+		echo "safety net: NOT installed (windows would stay open after a reboot): sl-fw install-units"
+	fi
 	systemctl list-timers 'sl-fw-*' --no-pager 2>/dev/null || true
 }
 
@@ -284,9 +638,11 @@ status() {
 }
 args=()
 minutes=60
+at_boot=0
 while (($#)); do
 	case "$1" in
 	--dry-run) DRY=1 ;;
+	--boot) at_boot=1 ;;
 	--minutes)
 		[[ "${2-}" =~ ^[1-9][0-9]*$ ]] || die "--minutes needs a number"
 		minutes="$2"
@@ -302,8 +658,21 @@ while (($#)); do
 done
 ((minutes <= 720)) || die "--minutes: at most 720 (12 h); open a new window later if needed"
 if ((!DRY)) && [[ "${EUID:-$(id -u)}" -ne 0 ]]; then die "run as root on the Proxmox host"; fi
-if ((!DRY)) && ! command -v pvesh >/dev/null 2>&1; then die "pvesh not found; this runs on the Proxmox host"; fi
+if ((!DRY)) && ! have_pve; then die "pvesh and qm not found; this runs on the Proxmox host"; fi
 
+toggle() { # toggle VM TAG 0|1 MESSAGE
+	local st=0
+	set_tag "$1" "$2" "$3" || st=$?
+	case "$st" in
+	0) log "$4" ;;
+	2) die "$1 has no rules tagged sl:$2; run infra/proxmox/setup-firewall.sh --apply first" ;;
+	*) die "could not switch sl:$2 on $1 (messages above)" ;;
+	esac
+}
+
+case "${args[0]:-}" in
+window | reconcile | relay | lan-face) take_lock ;;
+esac
 case "${args[0]:-}" in
 window)
 	[[ "${args[1]:-}" == open || "${args[1]:-}" == close ]] || die "usage: sl-fw window open|close VM [--minutes N]"
@@ -312,31 +681,21 @@ window)
 	;;
 relay)
 	case "${args[1]:-}" in
-	on)
-		set_tag governor ntfy-relay 1
-		log "iPhone relay ON: the governor may reach ntfy.sh over HTTPS"
-		;;
-	off)
-		set_tag governor ntfy-relay 0
-		log "iPhone relay OFF"
-		;;
+	on) toggle governor ntfy-relay 1 "iPhone relay ON: the governor may reach ntfy.sh over HTTPS" ;;
+	off) toggle governor ntfy-relay 0 "iPhone relay OFF" ;;
 	*) die "usage: sl-fw relay on|off" ;;
 	esac
 	;;
 lan-face)
 	case "${args[1]:-}" in
-	on)
-		set_tag brain lan-face 1
-		log "face and eeg reachable from the LAN"
-		;;
-	off)
-		set_tag brain lan-face 0
-		log "face and eeg: Tailscale only"
-		;;
+	on) toggle brain lan-face 1 "face and eeg reachable from the LAN" ;;
+	off) toggle brain lan-face 0 "face and eeg: Tailscale only" ;;
 	*) die "usage: sl-fw lan-face on|off" ;;
 	esac
 	;;
 sync) sync_sets ;;
+reconcile) reconcile "$at_boot" ;;
+install-units) install_units ;;
 status) status ;;
 *)
 	usage >&2

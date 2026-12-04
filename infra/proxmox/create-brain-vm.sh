@@ -8,12 +8,15 @@
 #
 # Disks (ZFS volumes on $SL_STORAGE, thin-provisioned; the serial tells
 # bootstrap-brain.sh which disk is which):
-#   scsi0 system   OS, Docker                         in PBS backups
+#   scsi0 system   OS                                 in PBS backups
 #   scsi1 sl-pg    Postgres data (zvol volblocksize 16K is the OpenZFS default)
 #   scsi2 sl-pgbr  pgBackRest repository
 #   scsi3 sl-models base models (re-downloaded by hash) backup=0
 #   scsi4 sl-corpus corpus, manifests, checkpoints and adapters
 #   scsi5 sl-zim   Kiwix ZIM files (re-downloaded by hash) backup=0
+#   scsi6 sl-docker Docker and containerd: images and build cache (rebuilt from
+#                  the lock, so backup=0; anything that must survive lives under
+#                  /srv/selflearning, never in a named Docker volume)
 set -euo pipefail
 
 SL_KIT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,7 +37,7 @@ VM_LAN="$SL_BRAIN_LAN"
 GPUS=()
 NO_GPU=0
 PROFILE="$SL_DISK_PROFILE"
-ROOT_GB="" PG_GB="" PGBR_GB="" MODELS_GB="" CORPUS_GB="" ZIM_GB=""
+ROOT_GB="" PG_GB="" PGBR_GB="" MODELS_GB="" CORPUS_GB="" ZIM_GB="" DOCKER_GB=""
 
 usage() {
 	cat <<EOF
@@ -49,7 +52,7 @@ Brain options:
                       Repeat for a second GPU. Default: the only NVIDIA GPU found.
   --no-gpu            create the VM without passthrough (add it later)
   --disk-profile P    2tb (default) or 1tb: sizes of the data disks
-  --root-gb N --pg-gb N --pgbr-gb N --models-gb N --corpus-gb N --zim-gb N
+  --root-gb N --pg-gb N --pgbr-gb N --models-gb N --corpus-gb N --zim-gb N --docker-gb N
                       override single disk sizes (GiB)
 
 $(sl_vm_common_usage)
@@ -86,7 +89,7 @@ while (($#)); do
 		PROFILE="$2"
 		shift 2
 		;;
-	--root-gb | --pg-gb | --pgbr-gb | --models-gb | --corpus-gb | --zim-gb)
+	--root-gb | --pg-gb | --pgbr-gb | --models-gb | --corpus-gb | --zim-gb | --docker-gb)
 		sl_need_arg "$1" "${2-}"
 		[[ "$2" =~ ^[1-9][0-9]*$ ]] || sl_die "$1 needs a size in GiB"
 		case "$1" in
@@ -96,6 +99,7 @@ while (($#)); do
 		--models-gb) MODELS_GB="$2" ;;
 		--corpus-gb) CORPUS_GB="$2" ;;
 		--zim-gb) ZIM_GB="$2" ;;
+		--docker-gb) DOCKER_GB="$2" ;;
 		esac
 		shift 2
 		;;
@@ -108,14 +112,31 @@ while (($#)); do
 done
 
 case "$PROFILE" in
-2tb) d_root=64 d_pg=128 d_pgbr=192 d_models=256 d_corpus=256 d_zim=160 ;;
-1tb) d_root=48 d_pg=64 d_pgbr=96 d_models=128 d_corpus=128 d_zim=96 ;;
+# Docker's disk: five M0 images (CUDA devel stage, torch with its CUDA libraries)
+# take 40-50 GB, and the containerd image store keeps every layer twice
+# (compressed and unpacked); M1 adds the region and service images.
+2tb) d_root=64 d_pg=128 d_pgbr=192 d_models=256 d_corpus=256 d_zim=160 d_docker=200 ;;
+1tb) d_root=48 d_pg=64 d_pgbr=96 d_models=128 d_corpus=128 d_zim=96 d_docker=120 ;;
 *) sl_die "--disk-profile must be 2tb or 1tb" ;;
 esac
 ROOT_GB="${ROOT_GB:-$d_root}" PG_GB="${PG_GB:-$d_pg}" PGBR_GB="${PGBR_GB:-$d_pgbr}"
 MODELS_GB="${MODELS_GB:-$d_models}" CORPUS_GB="${CORPUS_GB:-$d_corpus}" ZIM_GB="${ZIM_GB:-$d_zim}"
+DOCKER_GB="${DOCKER_GB:-$d_docker}"
 
 sl_vm_validate_common
+# Proxmox refuses to start a VM with more vCPUs than the host has CPU threads
+# ("MAX n vcpus allowed per VM on this node"), so check before creating it.
+if [[ "$SL_DRY_RUN" != 1 ]] || sl_have qm; then
+	host_threads="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+	if [[ "$host_threads" =~ ^[1-9][0-9]*$ ]] && ((VM_CORES > host_threads)); then
+		if [[ "$VM_CORES" == "$SL_BRAIN_CORES" ]]; then # the default, not an explicit --cores
+			sl_warn "this host has $host_threads CPU threads: the brain gets $host_threads vCPUs instead of $VM_CORES"
+			VM_CORES="$host_threads"
+		else
+			sl_die "--cores $VM_CORES: this host has $host_threads CPU threads, and Proxmox refuses to start a VM with more vCPUs; pass --cores $host_threads or fewer"
+		fi
+	fi
+fi
 ((VM_CORES >= 12 && VM_CORES <= 16)) || sl_warn "the plan sizes the brain at 12-16 vCPU (got $VM_CORES)"
 ((VM_MEMORY_MB >= 40960)) || sl_warn "the plan gives the brain 44 GB ($VM_MEMORY_MB MiB requested)"
 
@@ -176,6 +197,7 @@ cmd=(qm create "$VM_ID"
 	--scsi3 "$SL_STORAGE:$MODELS_GB,$SL_DISK_OPTS,serial=sl-models,backup=0"
 	--scsi4 "$SL_STORAGE:$CORPUS_GB,$SL_DISK_OPTS,serial=sl-corpus"
 	--scsi5 "$SL_STORAGE:$ZIM_GB,$SL_DISK_OPTS,serial=sl-zim,backup=0"
+	--scsi6 "$SL_STORAGE:$DOCKER_GB,$SL_DISK_OPTS,serial=sl-docker,backup=0"
 	--ide2 "$SL_STORAGE:cloudinit"
 	--boot order=scsi0
 	--serial0 socket

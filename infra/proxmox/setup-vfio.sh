@@ -145,19 +145,61 @@ PBT_STATUS=""
 if sl_have proxmox-boot-tool; then
 	PBT_STATUS="$(proxmox-boot-tool status 2>/dev/null || true)"
 fi
-if [[ -z "$BOOTLOADER" ]]; then
-	if grep -qi 'uefi' <<<"$PBT_STATUS" || { [[ -f /etc/kernel/cmdline ]] && ! grep -qi 'grub' <<<"$PBT_STATUS" && [[ -n "$PBT_STATUS" ]]; }; then
-		BOOTLOADER=systemd-boot
-	elif [[ -f /etc/default/grub ]]; then
-		BOOTLOADER=grub
-	elif [[ "$SL_DRY_RUN" == 1 ]]; then
-		sl_warn "bootloader unknown here; showing the systemd-boot variant (ZFS on UEFI without Secure Boot)"
-		BOOTLOADER=systemd-boot
-	else
-		sl_die "cannot tell the bootloader; check 'proxmox-boot-tool status' and pass --bootloader"
+
+# Which bootloader really starts this host. Proxmox VE on ZFS boots systemd-boot on UEFI,
+# but GRUB when Secure Boot is on or in legacy BIOS mode, and "proxmox-boot-tool status"
+# says "System currently booted with uefi" in both UEFI cases. So, in order:
+#  1. the firmware's current boot entry (efibootmgr -v: BootCurrent), which the Proxmox
+#     admin guide calls the safest way: systemd-bootx64.efi, or grubx64.efi/shimx64.efi;
+#  2. no EFI at all: GRUB in BIOS mode;
+#  3. the per-ESP lines of proxmox-boot-tool status ("<uuid> is configured with: grub" or
+#     "uefi (versions: ...)"), read the way pve8to9's bootloader check reads them;
+#  4. /etc/default/grub.
+BOOTLOADER_FROM=""
+EFI_DIR="${SL_EFI_DIR:-/sys/firmware/efi}"
+detect_bootloader() {
+	local efi cur entry
+	if [[ -d "$EFI_DIR" ]] && sl_have efibootmgr; then
+		efi="$(efibootmgr -v 2>/dev/null || true)"
+		cur="$(sed -n 's/^BootCurrent: *\([0-9A-Fa-f]\{4\}\).*/\1/p' <<<"$efi" | head -n1)"
+		if [[ -n "$cur" ]]; then
+			entry="$(grep -i "^Boot$cur" <<<"$efi" | head -n1 || true)"
+			case "${entry,,}" in
+			*systemd-boot*)
+				BOOTLOADER=systemd-boot BOOTLOADER_FROM="efibootmgr: Boot$cur is systemd-boot"
+				return 0
+				;;
+			*grubx64.efi* | *shimx64.efi*)
+				BOOTLOADER=grub BOOTLOADER_FROM="efibootmgr: Boot$cur is GRUB"
+				return 0
+				;;
+			esac
+		fi
 	fi
+	if [[ ! -d "$EFI_DIR" && -f /etc/default/grub && "$SL_DRY_RUN" != 1 ]]; then
+		BOOTLOADER=grub BOOTLOADER_FROM="legacy BIOS boot (no /sys/firmware/efi)"
+	elif grep -qE 'configured with:.*grub' <<<"$PBT_STATUS"; then
+		BOOTLOADER=grub BOOTLOADER_FROM="proxmox-boot-tool status: ESPs configured with grub"
+	elif grep -qE 'configured with:.*(uefi|systemd-boot) \(versions' <<<"$PBT_STATUS"; then
+		BOOTLOADER=systemd-boot BOOTLOADER_FROM="proxmox-boot-tool status: ESPs configured with uefi"
+	elif [[ -f /etc/default/grub ]]; then
+		BOOTLOADER=grub BOOTLOADER_FROM="/etc/default/grub exists"
+	fi
+}
+if [[ -z "$BOOTLOADER" ]]; then
+	detect_bootloader
+	if [[ -z "$BOOTLOADER" ]]; then
+		if [[ "$SL_DRY_RUN" == 1 ]]; then
+			sl_warn "bootloader unknown here; showing the systemd-boot variant (ZFS on UEFI without Secure Boot)"
+			BOOTLOADER=systemd-boot BOOTLOADER_FROM="assumed for this printout"
+		else
+			sl_die "cannot tell the bootloader; check 'efibootmgr -v' and 'proxmox-boot-tool status', then pass --bootloader"
+		fi
+	fi
+else
+	BOOTLOADER_FROM="--bootloader"
 fi
-sl_info "CPU: $CPU_VENDOR; bootloader: $BOOTLOADER; kernel options to ensure: ${TOKENS[*]}"
+sl_info "CPU: $CPU_VENDOR; bootloader: $BOOTLOADER ($BOOTLOADER_FROM); kernel options to ensure: ${TOKENS[*]}"
 
 # Add missing tokens to a space-separated command line.
 add_tokens() {
@@ -226,7 +268,9 @@ if [[ "$BOOTLOADER" == systemd-boot ]]; then
 	sl_run proxmox-boot-tool refresh
 else
 	sl_run update-grub
-	if grep -qi 'grub' <<<"$PBT_STATUS"; then
+	# GRUB on ESPs that proxmox-boot-tool keeps in sync (ZFS with Secure Boot): copy the
+	# new grub.cfg to every ESP of the mirror.
+	if [[ -f /etc/kernel/proxmox-boot-uuids ]] || grep -qi 'grub' <<<"$PBT_STATUS"; then
 		sl_run proxmox-boot-tool refresh
 	fi
 fi
@@ -234,6 +278,8 @@ fi
 cat <<EOF
 
 Reboot the host, then check:
+  cat /proc/cmdline                          # must contain: ${TOKENS[*]} (else the bootloader guess
+                                             # was wrong: efibootmgr -v, then --bootloader)
   lspci -nnk -s ${SLOTS[0]:-01:00}          # "Kernel driver in use: vfio-pci" for every function
   dmesg | grep -e DMAR -e IOMMU -e AMD-Vi   # IOMMU / remapping enabled
   ./inventory.sh --host --print              # GPU group isolated?

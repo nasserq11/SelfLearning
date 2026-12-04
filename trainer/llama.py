@@ -324,9 +324,17 @@ class ServerClient:
         n_predict: int,
         seed: int = 0,
         ignore_eos: bool = False,
+        n_probs: int = 0,
+        logit_bias: Sequence[tuple[int, float | bool]] | None = None,
     ) -> dict[str, Any]:
-        """Greedy completion (temperature 0) with an explicit, complete lora list."""
-        body = {
+        """Greedy completion (temperature 0) with an explicit, complete lora list.
+
+        n_probs > 0 adds completion_probabilities: per generated token the top n_probs
+        tokens with their log-probabilities from the raw logits (post_sampling_probs off; a
+        logit_bias changes the sampled token, not these). The pinned server leaves a token
+        out of them while it ends in an incomplete UTF-8 sequence (a lone byte token).
+        """
+        body: dict[str, Any] = {
             "prompt": prompt,
             "n_predict": n_predict,
             "temperature": 0.0,
@@ -336,6 +344,10 @@ class ServerClient:
             "ignore_eos": ignore_eos,
             "lora": lora,
         }
+        if n_probs > 0:
+            body.update(n_probs=n_probs, post_sampling_probs=False)
+        if logit_bias:
+            body["logit_bias"] = [[int(token), bias] for token, bias in logit_bias]
         return self._ok("POST", "/completion", body)
 
     def stream_completion(

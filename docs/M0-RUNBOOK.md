@@ -353,6 +353,9 @@ model's outputs, timings and versions; no keys).
 
 ```bash
 sudo brainctl bench --apply-power-limit
+# only if step 16 passed on the plain PEFT/TRL path ("the plain PEFT/TRL path PASSED where
+# Unsloth failed"), use this instead, so the numbers are those of the trainer your nights use:
+#   sudo brainctl bench --apply-power-limit --backend peft
 cat /opt/selflearning/config/capacity.yaml
 ```
 
@@ -360,13 +363,23 @@ It measures, for 2B and 4B: serving speed and first-token latency with the llm-m
 peak VRAM and step time for LoRA training at sequence length 1024 and 2048, conversion time and
 server restart time; then the CPU night responders (0.8B and 2B, Q4_K_M); then the GPU power
 limit and the temperature while training at 85% of the default limit (`--apply-power-limit`
-sets it for the bench and puts it back afterwards). Allow about an hour.
+sets it for the bench and puts it back afterwards). At the end of the 4B training run it keeps
+training for 10 more minutes (`--soak-minutes`), so the temperature is the card's steady state,
+not a short run's. Allow about an hour and a quarter. If the Unsloth image fails a training run,
+the bench repeats it in the PEFT/TRL image by itself and the file says so
+(`backend_fallback`).
 
 PASS: the last line is `wrote /opt/selflearning/config/capacity.yaml` with no
 `(not measured yet: ...)` after it. The file has `real: true`, your `tier`, the llama.cpp
 commit `59b716523f1ba73be12a9f0f51eb4c072b7fa523`, the sections `qwen3.5-2b`, `qwen3.5-4b`,
-`night_responder` and `gpu`. `ok: false` under `seq2048` (for example 4B on a 12 GB card) is a
-valid measurement, not a failure: it tells the night planner to use 1024 there.
+`night_responder` and `gpu`. Under each model's `train`, `backend` says which trainer measured
+it (`unsloth`, or `peft`) and `gradient_checkpointing` how. `peak_vram_mib` is what the whole
+card had in use (CUDA context and allocator reserve included; `peak_allocated_mib` beside it
+counts live tensors only), and `gpu.temp_c_at_85pct_power` is a number with `temp_soak` beside
+it. `ok: false` under `seq2048` (for example 4B on a 12 GB card) is a valid measurement, not a
+failure: it tells the night planner to use 1024 there. A length also gets `ok: false` with an
+`ok_reason` when it ran but used more than 95% of the card's memory: a night with uneven rows
+would not fit.
 
 ## 18. Protect it: UPS, backups, governor token, Tailscale, firewall, kill switch
 

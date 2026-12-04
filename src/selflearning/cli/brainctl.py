@@ -153,13 +153,29 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument(
         "--lora-dtype", choices=("auto", "bf16", "fp16"), help="default: tier file, else auto"
     )
-    b.add_argument("--backend", choices=("auto", "unsloth", "peft"), default="auto")
+    b.add_argument(
+        "--backend",
+        choices=("auto", "unsloth", "peft"),
+        default="auto",
+        help="auto: the Unsloth image, repeated in the PEFT/TRL image if it fails; peft: the "
+        "PEFT/TRL image only (use it if the smoke test passed only on that path)",
+    )
+    b.add_argument(
+        "--no-fallback", action="store_true", help="do not repeat a failed train phase with peft"
+    )
     b.add_argument(
         "--apply-power-limit",
         action="store_true",
         help="root: set 85%% of the default limit while training",
     )
     b.add_argument("--power-pct", type=float, default=85.0)
+    b.add_argument(
+        "--soak-minutes",
+        type=float,
+        default=10.0,
+        help="with --apply-power-limit: train this long at the end of the last model for the "
+        "steady-state temperature (default 10; 0 = no soak, temp_c_at_85pct_power stays null)",
+    )
     b.add_argument("--threads", type=int)
     return parser
 
@@ -363,6 +379,8 @@ def cmd_bench(args: argparse.Namespace, repo: Path) -> int:
         expected_commit=llama_pin(lock)[1],
         apply_power_limit=args.apply_power_limit,
         power_pct=args.power_pct,
+        soak_minutes=max(0.0, args.soak_minutes),
+        fallback=not args.no_fallback,
     )
     runner.out(f"bench ({runner.kind} runner), work directory {run_root}")
     return run_bench(runner, opts)

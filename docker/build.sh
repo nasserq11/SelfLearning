@@ -15,6 +15,10 @@
 #                       compute capabilities in config/tier.yaml (inventory.sh --vm)
 #   --jobs N            parallel compile jobs (default: CPUs, and for the CUDA build at
 #                       most one job per 3 GB of available memory)
+#   --torch-cuda-index URL  PyTorch index for the trainer and distill images (default: the
+#                       lock's [python.images].torch_cuda_index, CUDA 13.0: Turing and newer).
+#                       .../whl/cu126 is the recorded-decision path for a Pascal or Volta
+#                       card (trainer-peft only; see docs/M0-RUNBOOK.md, step 12)
 #   --lock FILE         versions lock (default: infra/versions.lock of this checkout)
 #   --dry-run           print, do not build
 #
@@ -36,6 +40,7 @@ DRY_RUN=0
 ALLOW_UNPINNED=0
 CUDA_ARCHS=""
 JOBS=""
+TORCH_INDEX_OVERRIDE=""
 TARGETS=()
 
 while [[ $# -gt 0 ]]; do
@@ -50,6 +55,12 @@ while [[ $# -gt 0 ]]; do
         --jobs)
             [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || die "--jobs needs a positive number"
             JOBS="$2"
+            shift
+            ;;
+        --torch-cuda-index)
+            [[ $# -ge 2 && "$2" =~ ^https://download\.pytorch\.org/whl/cu[0-9]{3}/?$ ]] ||
+                die "--torch-cuda-index needs a PyTorch CUDA index such as https://download.pytorch.org/whl/cu126"
+            TORCH_INDEX_OVERRIDE="${2%/}"
             shift
             ;;
         --lock)
@@ -143,6 +154,11 @@ for k, v in out.items():
 PY
 )" || die "infra/versions.lock is not ready for a build (messages above)"
 eval "$SETTINGS"
+if [[ -n "$TORCH_INDEX_OVERRIDE" && "$TORCH_INDEX_OVERRIDE" != "${TORCH_CUDA_INDEX%/}" ]]; then
+    info "WARNING: torch from $TORCH_INDEX_OVERRIDE instead of the lock's $TORCH_CUDA_INDEX:"
+    info "  a toolchain change; record it in docs/decisions/ and rerun the smoke test"
+    TORCH_CUDA_INDEX="$TORCH_INDEX_OVERRIDE"
+fi
 
 # CUDA architectures: the lock's list, an explicit one, or "auto" from config/tier.yaml.
 if [[ -z "$CUDA_ARCHS" ]]; then

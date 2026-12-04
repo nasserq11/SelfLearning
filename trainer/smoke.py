@@ -2,15 +2,18 @@
 
 Every candidate base passes it before use: 20 LoRA steps teach the sentinel
 "ping" -> "pong-7f3a" (loss on the completion only); the adapter is converted with the
-pinned convert_lora_to_gguf.py --base <local HF dir> --outtype f16; llama-server loads it
-with --lora and --lora-init-without-apply behind an API key; the client re-reads
-GET /lora-adapters, maps the id by path, and sends greedy completions that carry the
-complete lora list. It passes only if the sentinel appears at scale 1.0 and not at 0.0.
+pinned convert_lora_to_gguf.py --base <local HF dir> --outtype f16 and fitted to the base
+GGUF (trainer/lora_fuse.py: Qwen3.5's fused tensors); llama-server loads it with --lora and
+--lora-init-without-apply behind an API key; the client re-reads GET /lora-adapters, maps
+the id by path, and sends greedy completions that carry the complete lora list. It passes
+only if the sentinel appears at scale 1.0 and not at 0.0, with the converters and the
+server both from the pinned llama.cpp commit.
 
 Phases (all in one process, or split across images by brainctl):
 
   train    load the base, add the LoRA genome, train 20 steps, save the PEFT adapter
-  convert  adapter -> GGUF (f16); the base -> GGUF (f16) unless --base-gguf is given
+  convert  the base -> GGUF (f16) unless --base-gguf is given; then the adapter -> GGUF
+           (f16), fitted to that base GGUF exactly as a night converts it
   check    query llama-server; a local one is started unless --server-url is given
 
 Everything goes into <workdir>/report.json (timings, versions, outputs, verdict). The API
@@ -32,8 +35,8 @@ from typing import Any
 from . import REPORT_SCHEMA, SENTINEL_COMPLETION, SENTINEL_PROMPT, SMOKE_STEPS
 from .genome import DEFAULT_SEED, EFFECTIVE_BATCH, NIGHTLY_LR, PER_DEVICE_BATCH, SMOKE_LR
 from .report import (
-    commit_matches,
     llama_cpp_commit,
+    pin_status,
     read_json,
     runtime_versions,
     utc_now,
@@ -238,7 +241,9 @@ def phase_train(args: argparse.Namespace, workdir: Path) -> dict[str, Any]:
 def phase_convert(
     args: argparse.Namespace, workdir: Path, report: dict[str, Any]
 ) -> dict[str, Any]:
-    from .convert import base_command, lora_command, resolve_llama_cpp_dir, run_logged
+    """The base GGUF first (the served one, or a fresh f16 conversion), then the adapter,
+    converted and fitted to that base exactly as a night converts it."""
+    from .convert import base_command, convert_adapter, resolve_llama_cpp_dir, run_logged
 
     train = report.get("phases", {}).get("train")
     base_hf = args.base_hf or (Path(train["base_hf"]) if train else None)
@@ -249,22 +254,15 @@ def phase_convert(
         raise FileNotFoundError(f"no trained adapter in {adapter_dir}; run the train phase first")
     llama_cpp_dir = resolve_llama_cpp_dir(args.llama_cpp_dir)
     log = workdir / "convert.log"
-    adapter_gguf = workdir / "adapter.f16.gguf"
-    cmd = lora_command(llama_cpp_dir, adapter_dir, base_hf, adapter_gguf, outtype="f16")
-    adapter_s = run_logged(cmd, log)
     info: dict[str, Any] = {
         "llama_cpp_dir": str(llama_cpp_dir),
         "llama_cpp_commit": llama_cpp_commit(llama_cpp_dir),
-        "adapter_command": " ".join(cmd),
-        "adapter_gguf": str(adapter_gguf),
-        "adapter_sha256": _sha256(adapter_gguf),
-        "adapter_gguf_summary": gguf_summary(adapter_gguf, llama_cpp_dir),
-        "convert_adapter_s": round(adapter_s, 3),
     }
     if args.base_gguf is not None:
         if not args.base_gguf.is_file():
             raise FileNotFoundError(f"--base-gguf {args.base_gguf} does not exist")
-        info.update(base_gguf=str(args.base_gguf), base_converted=False, convert_base_s=None)
+        base_gguf = args.base_gguf
+        info.update(base_gguf=str(base_gguf), base_converted=False, convert_base_s=None)
     else:
         base_gguf = workdir / f"base.{args.base_outtype}.gguf"
         cmd = base_command(llama_cpp_dir, base_hf, base_gguf, outtype=args.base_outtype)
@@ -275,6 +273,17 @@ def phase_convert(
             base_command=" ".join(cmd),
             convert_base_s=round(base_s, 3),
         )
+    adapter_gguf = workdir / "adapter.f16.gguf"
+    converted = convert_adapter(llama_cpp_dir, adapter_dir, base_hf, base_gguf, adapter_gguf, log)
+    info.update(
+        adapter_command=converted["command"],
+        adapter_gguf=str(adapter_gguf),
+        adapter_sha256=_sha256(adapter_gguf),
+        adapter_gguf_summary=gguf_summary(adapter_gguf, llama_cpp_dir),
+        adapter_fit=converted["fit"],
+        convert_adapter_s=round(converted["convert_s"] + converted["fit_s"], 3),
+        fit_adapter_s=converted["fit_s"],
+    )
     return info
 
 
@@ -435,15 +444,33 @@ def run(args: argparse.Namespace) -> int:
         report["passed"] = bool(check["passed"])
         report["verdict"] = check["verdict"]
         convert = report["phases"].get("convert", {})
-        found = convert.get("llama_cpp_commit") or (check.get("server") or {}).get(
-            "version", {}
-        ).get("commit")
-        report["llama_cpp_matches_pin"] = commit_matches(found, report.get("expected_llama_commit"))
+        # A local server's version is known here; for an external one (brainctl) the runner
+        # reads it and completes this check (selflearning/cli/smoke_cmd.py).
+        server_commit = ((check.get("server") or {}).get("version") or {}).get("commit")
+        pins = pin_status(
+            report.get("expected_llama_commit"), convert.get("llama_cpp_commit"), server_commit
+        )
+        report["llama_cpp"] = pins
+        report["llama_cpp_matches_pin"] = pins["matches"]
+        if pins["matches"] is False:
+            report["passed"] = False
+            report["verdict"] = not_pinned_verdict(pins)
         report["timings_s"] = summarize_timings(report)
     report["finished_at"] = utc_now()
     write_json(report_path, report)
     print_summary(report, report_path)
     return 0 if report.get("passed") in (True, None) else 1
+
+
+def not_pinned_verdict(pins: dict[str, Any]) -> str:
+    """The verdict when the converters or the server are not the pinned llama.cpp build:
+    such a run says nothing about the build the brain serves with."""
+    parts = []
+    if pins.get("converter_matches_pin") is False:
+        parts.append(f"converters at {pins.get('converter_commit')}")
+    if pins.get("server_matches_pin") is False:
+        parts.append(f"llama-server at {pins.get('server_commit')}")
+    return f"not the pinned llama.cpp {pins.get('pin')}: {', '.join(parts)}"
 
 
 def summarize_timings(report: dict[str, Any]) -> dict[str, float | None]:

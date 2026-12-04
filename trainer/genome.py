@@ -11,6 +11,10 @@ layer types (for example Gated-DeltaNet's in_proj_qkv, in_proj_z, in_proj_a, in_
 and out_proj) are adapted automatically. Towers of multimodal checkpoints (Qwen3.5 ships
 as Qwen3_5ForConditionalGeneration with a vision encoder), multi-token-prediction heads
 and the output head are left out.
+
+The served Qwen3.5 GGUF fuses in_proj_qkv + in_proj_z and in_proj_b + in_proj_a; their
+LoRA pairs are fused exactly at conversion (trainer/lora_fuse.py), so the genome needs no
+exception for them.
 """
 
 from __future__ import annotations

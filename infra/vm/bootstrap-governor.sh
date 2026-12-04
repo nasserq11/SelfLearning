@@ -15,7 +15,7 @@
 #     will hold the minisign key (M4a); no other account can read it
 #  6. directories: /srv/selflearning/{data,run,exam,audit,artifacts},
 #     /etc/selflearning/secrets (0700)
-#  7. optional: NUT client (UPS events for alarms), Tailscale
+#  7. optional: NUT client (UPS events for alarms), Tailscale joined as tag:sl-governor
 #  8. self-check with PASS/FAIL lines
 set -euo pipefail
 
@@ -126,9 +126,7 @@ self_check() {
 	if [[ "$(stat -c %a "$ETC/secrets" 2>/dev/null)" == 700 ]]; then sl_pass "$ETC/secrets is 0700"; else sl_fail "$ETC/secrets (want 0700)"; fi
 	sl_check "directories under $SRV" test -d "$SRV/exam" -a -d "$SRV/audit" -a -d "$SRV/artifacts" -a -d "$SRV/run"
 	sl_check_chrony
-	if sl_have tailscale; then
-		if tailscale status >/dev/null 2>&1; then sl_pass "Tailscale connected"; else sl_skip "Tailscale installed, not logged in (sudo tailscale up ...)"; fi
-	fi
+	sl_check_tailscale tag:sl-governor 0
 	if [[ -n "$NUT_SERVER" ]]; then
 		sl_check "NUT: ups@$NUT_SERVER answers" upsc "ups@$NUT_SERVER" ups.status
 	fi
@@ -143,7 +141,7 @@ if ((!CHECK_ONLY)); then
 	phase_signer
 	phase_dirs
 	if [[ -n "$NUT_SERVER" ]]; then sl_setup_nut_client "$NUT_SERVER" "$NUT_PWFILE"; fi
-	if ((WITH_TAILSCALE)); then sl_setup_tailscale sl-governor "$TS_AUTHKEY_FILE"; fi
+	if ((WITH_TAILSCALE)); then sl_setup_tailscale sl-governor "$TS_AUTHKEY_FILE" tag:sl-governor; fi
 fi
 if [[ "$SL_DRY_RUN" == 1 ]]; then
 	sl_info "dry run: nothing changed"

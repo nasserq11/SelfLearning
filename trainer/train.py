@@ -173,18 +173,22 @@ class Loaded:
 
 
 def load_with_lora(hf_dir: Path, r: Resolved, *, max_seq_length: int, seed: int) -> Loaded:
-    """Load the base from a local HF dir and wrap it with the LoRA genome."""
+    """Load the base from a local HF dir and wrap it with the LoRA genome.
+
+    The LoRA initialisation (lora_A is random, lora_B zero) is seeded with `seed` on both
+    backends, so the same seed gives the same adapter init and a new seed a new one.
+    """
     set_offline_env()
     if r.backend == "unsloth":
         return _load_unsloth(hf_dir, r, max_seq_length=max_seq_length, seed=seed)
-    return _load_peft(hf_dir, r)
+    return _load_peft(hf_dir, r, seed=seed)
 
 
 def _tokenizer_of(processor: Any) -> Any:
     return getattr(processor, "tokenizer", None) or processor
 
 
-def _load_peft(hf_dir: Path, r: Resolved) -> Loaded:
+def _load_peft(hf_dir: Path, r: Resolved, *, seed: int) -> Loaded:
     import transformers
     from peft import get_peft_model
 
@@ -219,6 +223,10 @@ def _load_peft(hf_dir: Path, r: Resolved) -> Loaded:
         )
     selection = select_lora_targets(model_modules(model), vocab_size_of(model))
     vocab_before = int(model.get_input_embeddings().weight.shape[0])
+    # get_peft_model draws lora_A from torch's global RNG; Trainer seeds only later, after
+    # the adapter exists. Seed right here so --seed fixes the init (the Unsloth path passes
+    # random_state=seed, which does the same).
+    transformers.set_seed(seed)
     model = get_peft_model(model, lora_config(selection))
     return Loaded(model, tokenizer, selection, model_class, vocab_before)
 
@@ -243,6 +251,9 @@ def _load_unsloth(hf_dir: Path, r: Resolved, *, max_seq_length: int, seed: int) 
     tokenizer = _tokenizer_of(processor)
     selection = select_lora_targets(model_modules(model), vocab_size_of(model))
     vocab_before = int(model.get_input_embeddings().weight.shape[0])
+    import transformers
+
+    transformers.set_seed(seed)  # as on the PEFT path, whatever random_state does inside
     model = Fast.get_peft_model(
         model,
         r=LORA_R,
@@ -258,8 +269,47 @@ def _load_unsloth(hf_dir: Path, r: Resolved, *, max_seq_length: int, seed: int) 
     return Loaded(model, tokenizer, selection, f"unsloth.{Fast.__name__}", vocab_before)
 
 
+def checkpointing_mode(backend: str) -> str:
+    """How gradient checkpointing is switched on; the bench and the trainer use the same."""
+    if backend == "unsloth":
+        return "unsloth: use_gradient_checkpointing='unsloth' at get_peft_model (offloaded)"
+    return "transformers: gradient_checkpointing_enable(use_reentrant=False)"
+
+
+def enable_checkpointing(model: Any, backend: str) -> None:
+    """Switch gradient checkpointing on outside a Trainer (the bench), exactly as the
+    Trainer does it from _training_args: the PEFT backend gets transformers' non-reentrant
+    checkpointing; an Unsloth model keeps the mode set at get_peft_model, untouched."""
+    if backend != "unsloth":
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+
+def checkpointing_state(model: Any) -> dict[str, Any]:
+    """What is actually active: the checkpoint functions bound to the model's layers."""
+    funcs: set[str] = set()
+    for module in model.modules():
+        fn = getattr(module, "_gradient_checkpointing_func", None)
+        if fn is None:
+            continue
+        inner = getattr(fn, "func", fn)  # functools.partial(checkpoint, **kwargs)
+        name = f"{getattr(inner, '__module__', '?')}.{getattr(inner, '__qualname__', inner)}"
+        keywords = getattr(fn, "keywords", None) or {}
+        funcs.add(f"{name}({', '.join(f'{k}={v}' for k, v in sorted(keywords.items()))})")
+    return {
+        "enabled": bool(getattr(model, "is_gradient_checkpointing", False)),
+        "functions": sorted(funcs),
+    }
+
+
 def _training_args(r: Resolved, settings: TrainSettings, work: Path) -> dict[str, Any]:
-    """TrainingArguments shared by both engines (the genome, explicit everywhere)."""
+    """TrainingArguments shared by both engines (the genome, explicit everywhere).
+
+    Gradient checkpointing: the Trainer switches it on only for the PEFT backend. An Unsloth
+    model already has Unsloth's own (offloaded) checkpointing from get_peft_model, and a
+    second gradient_checkpointing_enable from the Trainer would rebind it with other
+    arguments; the bench measures Unsloth's own mode, so the nights must run it too.
+    """
+    hf_checkpointing = r.backend != "unsloth"
     return {
         "output_dir": str(work / "trainer-state"),
         "max_steps": settings.steps,
@@ -277,8 +327,8 @@ def _training_args(r: Resolved, settings: TrainSettings, work: Path) -> dict[str
         "bf16": r.dtype == "bf16",
         "fp16": r.dtype == "fp16",
         "use_cpu": r.device == "cpu",
-        "gradient_checkpointing": True,
-        "gradient_checkpointing_kwargs": {"use_reentrant": False},
+        "gradient_checkpointing": hf_checkpointing,
+        "gradient_checkpointing_kwargs": {"use_reentrant": False} if hf_checkpointing else None,
         "logging_steps": 1,
         "save_strategy": "no",
         "report_to": "none",
@@ -366,6 +416,10 @@ def train_rows(
         "final_loss": losses[-1] if losses else None,
         "rows": len(rows),
         "vocab_unchanged": vocab_after == loaded.vocab_before,
+        "gradient_checkpointing": {
+            "mode": checkpointing_mode(r.backend),
+            **checkpointing_state(loaded.model),
+        },
     }
 
 

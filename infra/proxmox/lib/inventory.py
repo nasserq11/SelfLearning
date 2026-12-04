@@ -96,6 +96,52 @@ def compute_bf16(gpus: list[dict[str, Any]]) -> bool:
     return all(cc_tuple(c) >= (8, 0) for c in ccs)
 
 
+# The oldest GPU the images support. torch 2.14.1 has no CUDA 12.8 build; its CUDA 13.0
+# build (the trainer and distill images, infra/versions.lock [python.images]) has kernels
+# for compute capability 7.5 (Turing) to 12.0 only, and Unsloth's Triton kernels need 7.0+.
+MIN_CC = (7, 5)
+
+
+def generation(cc: tuple[int, int]) -> str:
+    if cc >= (7, 5):
+        return "Turing or newer"
+    if cc >= (7, 0):
+        return "Volta"
+    if cc >= (6, 0):
+        return "Pascal"
+    if cc >= (5, 0):
+        return "Maxwell"
+    return "pre-Maxwell"
+
+
+def unsupported_gpus(gpus: list[dict[str, Any]]) -> list[str]:
+    """'<name> (compute capability X.Y, <generation>)' for every measured GPU below MIN_CC."""
+    out = []
+    for g in gpus:
+        cc = g.get("compute_capability")
+        if cc is None:
+            continue
+        try:
+            value = cc_tuple(cc)
+        except ValueError:
+            continue
+        if value < MIN_CC:
+            out.append(f"{g.get('name') or 'GPU'} (compute capability {cc}, {generation(value)})")
+    return out
+
+
+OLD_GPU_STOP = (
+    "STOP: SelfLearning's images support compute capability {min} (Turing: RTX 20, GTX 16, T4)\n"
+    "  and newer. torch 2.14.1 for CUDA 13.0 has no kernels for older cards, and Unsloth needs\n"
+    "  Triton (compute capability 7.0+), so the smoke test would fail in both images after hours\n"
+    "  of builds. The tier file is written, but do not go on with steps 13-17 of\n"
+    "  docs/M0-RUNBOOK.md. Tell Claude: the way forward is a Turing-or-newer card, or a recorded\n"
+    "  toolchain decision (the plain PEFT/TRL image from PyTorch's CUDA 12.6 index, whose\n"
+    "  torch 2.14.1 still has Pascal and Volta kernels, plus this card's architecture in the\n"
+    "  llama.cpp build; fp16 only)."
+)
+
+
 # ---------------------------------------------------------------------------
 # Minimal YAML subset writer and reader
 # ---------------------------------------------------------------------------
@@ -582,6 +628,15 @@ def host_facts(raw: str, report: list[str], missing: list[str]) -> dict[str, Any
                 else ""
             )
         )
+        if cc_hint is not None and cc_tuple(cc_hint) < MIN_CC:
+            report.append(
+                f"    WARNING: the images need compute capability {MIN_CC[0]}.{MIN_CC[1]} (Turing)"
+                " or newer; inventory.sh --vm confirms it, and stops if the card is older"
+            )
+            missing.append(
+                f"a GPU the images support: this looks like {arch} (~{cc_hint});"
+                f" {MIN_CC[0]}.{MIN_CC[1]} (Turing) or newer is needed"
+            )
         if link:
             report.append(
                 f"    PCIe link: capable {link.get('LnkCap', '?')}, now {link.get('LnkSta', '?')}"
@@ -902,6 +957,14 @@ def main(argv: list[str] | None = None) -> int:
         print("inventory: internal error: YAML round trip failed", file=sys.stderr)
         return 3
 
+    old = unsupported_gpus(doc.get("gpus") or [])
+    if old:
+        report.append("Unsupported GPU")
+        for line in old:
+            report.append(f"  {line}")
+        report.extend(
+            "  " + line for line in OLD_GPU_STOP.format(min=f"{MIN_CC[0]}.{MIN_CC[1]}").splitlines()
+        )
     report_text = "\n".join(report) + "\n"
     print(report_text, file=sys.stderr, end="")
     if args.report:
@@ -909,9 +972,15 @@ def main(argv: list[str] | None = None) -> int:
             fh.write(report_text)
     if args.do_print or not args.out:
         sys.stdout.write(text)
-        return 0
-    atomic_write(args.out, text)
-    print(f"inventory: wrote {args.out}", file=sys.stderr)
+    else:
+        atomic_write(args.out, text)
+        print(f"inventory: wrote {args.out}", file=sys.stderr)
+    if old:
+        print(
+            "inventory: STOP: this GPU is older than the images support (see above)",
+            file=sys.stderr,
+        )
+        return 3
     return 0
 
 
