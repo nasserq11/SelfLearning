@@ -10,4 +10,6 @@ Everything researched while planning SelfLearning, in the order it happened. Mar
 6. [The merge step](merge/README.md): integrator, writers and final review. The result is [docs/design](../design/README.md).
 7. [Workflow scripts](workflows/) that ran each round (prompts, schemas and instructions given to every agent).
 
+8. [AI server research](hardware/README.md): GPUs, platform, Proxmox passthrough and compute needs, fact-checked, with the buying guide.
+
 Later research (benchmarks on your hardware, new rounds) goes here too.
