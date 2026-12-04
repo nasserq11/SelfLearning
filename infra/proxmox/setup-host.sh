@@ -7,7 +7,8 @@
 # 1. Package repositories: disable the enterprise repositories (they need a
 #    subscription) with "Enabled: no" and add pve-no-subscription
 #    (/etc/apt/sources.list.d/proxmox.sources, deb822 format of PVE 9).
-# 2. Tools: pciutils, dmidecode, gnupg, curl, python3 (inventory, image checks).
+# 2. Tools: pciutils, dmidecode, gnupg, curl, python3 (inventory, image checks),
+#    efibootmgr (setup-vfio.sh reads which bootloader the firmware started).
 # 3. ZFS ARC limit 3 GiB (zfs_arc_max) with zfs_arc_min 1 GiB, applied now and
 #    at boot (/etc/modprobe.d/zfs.conf, initramfs rebuilt: root is on ZFS).
 # 4. chrony on the host serves time to the brain and governor VMs on the LAN.
@@ -103,7 +104,7 @@ fi
 # --- 2. packages ----------------------------------------------------------------------
 if ((DO_PACKAGES)); then
 	sl_run apt-get update
-	sl_run apt-get install -y pciutils dmidecode gnupg curl python3 chrony
+	sl_run apt-get install -y pciutils dmidecode gnupg curl python3 chrony efibootmgr
 fi
 
 # --- 3. ZFS ARC -----------------------------------------------------------------------

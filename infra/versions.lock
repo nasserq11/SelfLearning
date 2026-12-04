@@ -84,13 +84,14 @@ pip = "26.3"
 # torch 2.14.1 has no CUDA 12.8 build: PyTorch's release matrix at tag v2.14.1
 # (.github/scripts/generate_binary_build_matrix.py, .ci/manywheel/build_env_setup.py) builds
 # CUDA 12.6 (compute capability 5.0-9.0: Maxwell to Hopper, no Blackwell) and CUDA 13.0 and
-# 13.2 (7.5-12.0: Turing to Blackwell). So the images use CUDA 13.0, the same build as
-# PyPI's torch 2.14.1 (sm_75 sm_80 sm_86 sm_90 sm_100 sm_120, checked); it needs driver R580+,
-# which the plan already requires. The supported cards are therefore Turing (RTX 20, GTX 16,
-# T4) and newer; inventory.sh --vm stops on anything older. The CUDA 12.6 index is the
-# documented way out for a Pascal or Volta card (docker/build.sh --torch-cuda-index ...;
-# trainer-peft only, since Unsloth's Triton kernels need compute capability 7.0+): a
-# toolchain decision to record in docs/decisions/, never a silent switch.
+# 13.2 (7.5-12.0: Turing to Blackwell). So the images use CUDA 13.0, the variant PyPI's
+# torch 2.14.1 is too (kernels for sm_75 sm_80 sm_86 sm_90 sm_100 sm_120, checked); it needs
+# driver R580+, which the plan already requires. The supported cards are therefore Turing
+# (RTX 20, GTX 16, T4) and newer; inventory.sh --vm stops on anything older. The CUDA 12.6
+# index is the documented way out for a Pascal or Volta card (docker/build.sh
+# --torch-cuda-index ... trainer-peft, the plain PEFT/TRL path; Unsloth needs Triton, which
+# PyTorch allows only from compute capability 7.0): a toolchain decision to record in
+# docs/decisions/, never a silent switch.
 torch_cuda_index = "https://download.pytorch.org/whl/cu130"
 torch_cpu_index = "https://download.pytorch.org/whl/cpu"
 pypi_index = "https://pypi.org/simple"

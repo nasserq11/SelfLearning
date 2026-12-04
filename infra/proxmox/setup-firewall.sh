@@ -124,9 +124,25 @@ disarm_rollback() {
 	systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
+# Wait while the rollback service runs (a oneshot is "activating" while it runs).
+wait_for_rollback_run() {
+	local st n=0
+	while st="$(systemctl show -p ActiveState --value "$RB_UNIT.service" 2>/dev/null)" &&
+		[[ "$st" == activating || "$st" == deactivating ]] && ((n < 900)); do
+		((n > 0)) || sl_info "the rollback is running right now; waiting for it to finish"
+		n=$((n + 1))
+		sleep 1
+	done
+}
+
 case "$ACTION" in
 confirm)
 	sl_require_root
+	# Stop the timer first, so it cannot start the rollback while we decide, and wait
+	# for a rollback that is already running; then the state file tells the truth.
+	read_state
+	if [[ "$ST_WORD" == pending ]]; then systemctl stop "$RB_UNIT.timer" >/dev/null 2>&1 || true; fi
+	wait_for_rollback_run
 	read_state
 	case "$ST_WORD" in
 	pending)

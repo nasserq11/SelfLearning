@@ -25,7 +25,7 @@ steps 1-8 and another for 9-17.
 | File | What it does |
 |---|---|
 | `inventory.sh` (+ `lib/inventory.py`) | hardware report; writes `config/tier.yaml` (`--host`, then `--vm` in the brain) |
-| `setup-host.sh` | no-subscription repository, tools, ZFS ARC 3 GiB, chrony for the VMs, installs `sl-kill`/`sl-fw` |
+| `setup-host.sh` | no-subscription repository, tools, ZFS ARC 3 GiB, chrony for the VMs, installs `sl-kill`/`sl-fw` and the units that close update windows |
 | `setup-vfio.sh` | IOMMU kernel options, vfio modules, binds every function of the GPU, blacklists nvidia/nouveau |
 | `setup-networks.sh` | bridges `govlink`, `examlink`, `sbxvlan` (no uplinks) |
 | `fetch-cloud-image.sh` | Ubuntu 24.04 and Debian 13 cloud images, checksum (and signature) checked |
@@ -33,7 +33,7 @@ steps 1-8 and another for 9-17.
 | `setup-nut.sh` | NUT for the UPS: clean shutdown at 30 %, events for the VMs |
 | `setup-governor-token.sh` | the governor's Proxmox user and token: snapshot, back up, stop, start the brain only |
 | `setup-firewall.sh` + `firewall/*.fw.in` | Proxmox firewall for the host and the three VMs, with automatic rollback |
-| `sl-fw` | update windows, iPhone relay, LAN access to face, address-set refresh |
+| `sl-fw` | update windows (they close by themselves, also across a reboot), iPhone relay, LAN access to face, address-set refresh |
 | `sl-kill`, [`KILLSWITCH.md`](KILLSWITCH.md) | the kill switch |
 
 ## What you need
@@ -77,7 +77,7 @@ Names differ by board; look in the manual for the equivalents.
 | Resizable BAR | **on** (off only if the VM fails to start with the GPU) | better GPU access; the inventory reads the BAR size |
 | Primary display / initial display output | **iGPU** if the CPU has one | the host keeps a console; the NVIDIA card stays free for the brain |
 | Restore on AC power loss | **power on** | the box comes back by itself after a power cut (UPS step) |
-| Secure Boot | off is simplest | with it on, Proxmox uses GRUB instead of systemd-boot; both work here |
+| Secure Boot | off is simplest | with it on, Proxmox uses GRUB instead of systemd-boot; both work here (`setup-vfio.sh` asks the firmware which one it started) |
 | Fan / power profile | default | GPU power is limited later by gpu-steward |
 
 Without an iGPU the NVIDIA card shows the boot screen; that is fine, but after step 5 the host
@@ -113,15 +113,20 @@ reboot                     # if a new kernel arrived
 
 `setup-host.sh` disables the enterprise repositories (`Enabled: no` in `pve-enterprise.sources`
 and `ceph.sources`; they need a subscription), adds `pve-no-subscription` in
-`/etc/apt/sources.list.d/proxmox.sources`, installs `pciutils dmidecode gnupg curl python3 chrony`,
-limits the ZFS ARC to 3 GiB (`/etc/modprobe.d/zfs.conf`: `zfs_arc_max=3221225472`,
+`/etc/apt/sources.list.d/proxmox.sources`, installs `pciutils dmidecode gnupg curl python3 chrony
+efibootmgr`, limits the ZFS ARC to 3 GiB (`/etc/modprobe.d/zfs.conf`: `zfs_arc_max=3221225472`,
 `zfs_arc_min=1073741824`; applied now and in the initramfs, because the root is on ZFS), lets
 chrony serve time to the LAN (`/etc/chrony/conf.d/selflearning.conf`), installs `sl-kill` and
-`sl-fw` to `/usr/local/sbin`, and writes `/etc/selflearning/proxmox.env`.
+`sl-fw` to `/usr/local/sbin` together with the units that close update windows on time
+(`sl-fw install-units`, see step 16), and writes `/etc/selflearning/proxmox.env`.
 
 **Edit `/etc/selflearning/proxmox.env` now:** set `SL_BRAIN_LAN` and `SL_GOVERNOR_LAN` to the two
 fixed addresses (CIDR form, e.g. `192.168.1.51/24`) and, if you like, `SL_ADMIN_CIDR` to your
-laptop's address.
+laptop's address. **Check `SL_LAN_DNS`:** it is the resolver this host uses (the first IPv4
+`nameserver` in `/etc/resolv.conf`, else the gateway). The brain and governor get it through
+cloud-init and the firewall lets them send DNS only there, so it must be a resolver that answers
+them (a router, a Pi-hole or AdGuard on your LAN, or a public one). Change it before creating the
+VMs if your network's DNS is somewhere else.
 
 Check: `cat /sys/module/zfs/parameters/zfs_arc_max` prints `3221225472`; `chronyc tracking` shows
 `Leap status : Normal`; the web UI no longer warns about the enterprise repository on updates.
@@ -138,8 +143,13 @@ What it does (from the Proxmox admin guide, "PCI(e) Passthrough"):
 - **Kernel command line.** Intel: `intel_iommu=on iommu=pt` (on by default since kernel 6.8, stated
   anyway); AMD: `iommu=pt` (AMD-Vi is on by default). With **systemd-boot** (ZFS on UEFI without
   Secure Boot) the line lives in `/etc/kernel/cmdline` and `proxmox-boot-tool refresh` applies it;
-  with **GRUB** it is `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` plus `update-grub`. The
-  script finds out which one you have (`proxmox-boot-tool status`); `--bootloader` overrides it.
+  with **GRUB** (Secure Boot on, or legacy BIOS) it is `GRUB_CMDLINE_LINUX_DEFAULT` in
+  `/etc/default/grub` plus `update-grub` and `proxmox-boot-tool refresh` for the mirror's ESPs.
+  `proxmox-boot-tool status` says "booted with uefi" for both UEFI cases, so the script first asks
+  the firmware which loader it started (`efibootmgr -v`: the `BootCurrent` entry is
+  `systemd-bootx64.efi`, or `grubx64.efi`/`shimx64.efi`), as the admin guide recommends, then reads
+  the per-ESP lines of `proxmox-boot-tool status` ("configured with: grub" or "uefi"). It prints
+  what it decided and why; `--bootloader` overrides it.
 - **Modules:** `/etc/modules-load.d/vfio.conf` loads `vfio`, `vfio_iommu_type1`, `vfio_pci`.
 - **Binding by id:** `/etc/modprobe.d/vfio.conf` has `options vfio-pci ids=<GPU>,<HDMI audio>[,<USB-C>]
   disable_vga=1` (every function of the card) and `softdep` lines so vfio-pci claims them before
@@ -150,6 +160,7 @@ What it does (from the Proxmox admin guide, "PCI(e) Passthrough"):
 After the reboot, check:
 
 ```bash
+cat /proc/cmdline                          # contains iommu=pt (else the bootloader was misjudged)
 lspci -nnk -s 01:00                        # "Kernel driver in use: vfio-pci" on every function
 dmesg | grep -e DMAR -e IOMMU -e AMD-Vi    # IOMMU / interrupt remapping enabled
 ./inventory.sh --host                      # writes ../../config/tier.yaml; "GPU group is isolated"
@@ -162,6 +173,10 @@ update the BIOS, and check the IOMMU setting is "Enabled", not "Auto". The ACS o
 used here: it weakens the isolation the sandbox design relies on.
 
 Open `config/tier.yaml` and set `psu_watts:` to your power supply's rating; re-runs keep it.
+
+If the report warns that the card looks older than Turing (compute capability below 7.5: Pascal
+or Volta), stop and tell Claude: the trainer images have no kernels for it (torch 2.14.1 for
+CUDA 13.0 starts at 7.5), and `inventory.sh --vm` will stop on it (docs/M0-RUNBOOK.md, step 12).
 
 ## 6. Networks
 
@@ -210,22 +225,36 @@ checked against `SHA512SUMS` from the same HTTPS server. Both land in `/var/lib/
 |---|---|---|---|---|---|---|
 | governor | 102 | Debian 13, q35, SeaBIOS | 2 vCPU (2-4) / 6 GB (6-8) | 40 GB | LAN, govlink, examlink, sbxvlan | 1 (first up, last down) |
 | sandbox | 103 | Debian 13, q35, SeaBIOS | 2 / 4 GB | 24 GB | sbxvlan; unplugged update uplink on LAN | 2 |
-| brain | 101 | Ubuntu 24.04, **q35 + OVMF** (EFI disk, Secure Boot keys not enrolled) | **14 vCPU** (12-16), **44 GB**, CPU type host, **ballooning off** | system 64 GB + 5 data disks | LAN, govlink, examlink, sbxvlan | 3 (last up, first down) |
+| brain | 101 | Ubuntu 24.04, **q35 + OVMF** (EFI disk, Secure Boot keys not enrolled) | **14 vCPU** (12-16; fewer if the host has fewer CPU threads, see below), **44 GB**, CPU type host, **ballooning off** | system 64 GB + 6 data disks | LAN, govlink, examlink, sbxvlan | 3 (last up, first down) |
 
 Every VM: CPU type `host`, `virtio-scsi-single` with an IO thread, TRIM and SSD emulation per disk,
 cloud-init (user `sl` with your key, no password, no automatic upgrade), serial console
 (`qm terminal <id>`), QEMU guest agent, the Proxmox firewall flag on every NIC, autostart on.
 
+**vCPUs.** Proxmox refuses to start a VM with more vCPUs than the host has CPU threads ("MAX n
+vcpus allowed per VM on this node"). `create-brain-vm.sh` checks that before it creates the VM: with
+the default 14 on, say, a 6-core/12-thread CPU it gives the brain 12 and says so; an explicit
+`--cores` above the host's threads stops it.
+
 **Brain data disks** (thin ZFS volumes; `--disk-profile 1tb` for 1 TB NVMe disks):
 
-| Disk | Serial | Mounted at (in the VM) | 2 TB profile | In PBS backups |
-|---|---|---|---|---|
-| scsi0 | - | `/` (OS, Docker) | 64 GB | yes |
-| scsi1 | `sl-pg` | `/srv/selflearning/data/postgres` | 128 GB | yes |
-| scsi2 | `sl-pgbr` | `/srv/selflearning/data/pgbackrest` | 192 GB | yes |
-| scsi3 | `sl-models` | `/srv/selflearning/models` (`hf/`, `gguf/`) | 256 GB | no (`backup=0`; re-downloaded by hash) |
-| scsi4 | `sl-corpus` | `/srv/selflearning/corpus` and `/srv/selflearning/adapters` | 256 GB | yes |
-| scsi5 | `sl-zim` | `/srv/selflearning/zim` | 160 GB | no (`backup=0`) |
+| Disk | Serial | Mounted at (in the VM) | 2 TB profile | 1 TB profile | In PBS backups |
+|---|---|---|---|---|---|
+| scsi0 | - | `/` (OS) | 64 GB | 48 GB | yes |
+| scsi1 | `sl-pg` | `/srv/selflearning/data/postgres` | 128 GB | 64 GB | yes |
+| scsi2 | `sl-pgbr` | `/srv/selflearning/data/pgbackrest` | 192 GB | 96 GB | yes |
+| scsi3 | `sl-models` | `/srv/selflearning/models` (`hf/`, `gguf/`) | 256 GB | 128 GB | no (`backup=0`; re-downloaded by hash) |
+| scsi4 | `sl-corpus` | `/srv/selflearning/corpus` and `/srv/selflearning/adapters` | 256 GB | 128 GB | yes |
+| scsi5 | `sl-zim` | `/srv/selflearning/zim` | 160 GB | 96 GB | no (`backup=0`) |
+| scsi6 | `sl-docker` | `/var/lib/docker` and `/var/lib/containerd` (bind mounts) | 200 GB | 120 GB | no (`backup=0`; images are rebuilt from the lock) |
+
+**Why Docker has its own disk.** A fresh Docker 29 uses the containerd image store, which keeps
+every image layer twice (compressed and unpacked) under `/var/lib/containerd`, apart from Docker's
+own `/var/lib/docker` (Docker docs, "containerd image store", "Disk space usage"). The five M0 images
+(the CUDA devel build stage, torch with its CUDA libraries) take 40-50 GB, more than the 1 TB
+profile's whole system disk. The images are rebuilt from the lock, so the disk is not backed up:
+anything that must survive lives under `/srv/selflearning` (bind mounts), never in a named Docker
+volume.
 
 The Postgres volume gets the OpenZFS default `volblocksize` of 16K, which the design asks for
 (check: `qm config 101 | grep '^scsi1'` names the volume, then
@@ -287,17 +316,38 @@ sudo reboot
 sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --check-only
 ```
 
-`bootstrap-brain.sh` does, in order: updates and the full generic kernel; chrony from the host; the
-five data disks, found by serial, formatted **only if blank** and only with `--format-disks`, and
-mounted (empty mount points are made immutable so nothing lands on the system disk if a data disk is
-missing); the directories `/srv/selflearning/{models/hf,models/gguf,adapters,corpus,data,zim,run}`;
+`bootstrap-brain.sh` does, in order: updates and the full generic kernel; automatic upgrades
+switched off (below); chrony from the host; the six data disks, found by serial, formatted **only
+if blank** and only with `--format-disks`, and mounted (empty mount points are made immutable so
+nothing lands on the system disk if a data disk is missing; the `sl-docker` disk is bind-mounted at
+`/var/lib/docker` and `/var/lib/containerd` before Docker is installed, and a drop-in keeps docker
+and containerd from starting without it); the directories
+`/srv/selflearning/{models/hf,models/gguf,adapters,corpus,data,zim,run}`;
 `/etc/selflearning/secrets` (0700) with one API key per llama-server (`llama-llm-main.key`,
 `llama-llm-eval.key`, `llama-llm-night.key`, `llama-embed.key`, `llama-llm-judge.key`, 0600, made
 here and never committed) and a placeholder for the ntfy token; and `brainctl`: uv 0.11.32 from PyPI,
 checked by its sha256, in `/opt/sl-uv`, then `uv sync --frozen --no-dev` in `/opt/selflearning`
 (pydantic and PyYAML only; the training stack lives in the images) and the links
 `/usr/local/bin/uv` and `/usr/local/bin/brainctl`. Run it as `sudo brainctl ...` (it drives Docker
-and writes to `/srv/selflearning/run` and `config/`).
+and writes to `/srv/selflearning/run` and `config/`). Last, the Tailscale guard (step 15), so it is
+in place before Tailscale ever starts.
+
+**Updates on the brain are deliberate.** Ubuntu's cloud image installs security updates by itself
+(unattended-upgrades), and NVIDIA driver updates arrive that way too: the new libraries then no
+longer match the loaded kernel module ("Failed to initialize NVML: Driver/library version
+mismatch") and every CUDA program fails until a reboot. Holding only the driver packages would be
+worse, because a kernel update would then come without its precompiled NVIDIA module. So the
+bootstrap writes `/etc/apt/apt.conf.d/52selflearning-no-auto-upgrades`
+(`APT::Periodic::Unattended-Upgrade "0"`) and disables `apt-daily-upgrade.timer`. Update the brain
+by hand, everything together, in an update window, then reboot and check, as for any toolchain
+change:
+
+```bash
+sl-fw window open brain --minutes 90                     # [host], once the firewall is on
+sudo apt-get update && sudo apt-get full-upgrade && sudo reboot
+sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --check-only
+sudo brainctl smoke-test --model qwen3.5-2b              # and, from M4, the golden run
+```
 
 **NVIDIA driver choice.** Ubuntu's own packages, branch **580-server** (R580, which the plan needs;
 `--driver-branch 590` or newer also works), installed with `ubuntu-drivers install --gpgpu`: the
@@ -306,7 +356,9 @@ headless (no X, no OpenGL) with **precompiled, signed kernel modules** (no DKMS 
 key enrolment), and `nvidia-utils-580-server` adds `nvidia-smi`. The **open kernel modules**
 (`580-server-open`) are chosen for Turing (RTX 20 / GTX 16) and newer: NVIDIA's default since R560
 and the only option for RTX 50. Older cards (Pascal, Volta) get the proprietary modules; R580 is the
-last branch for them. `--driver open|proprietary` overrides the choice. Ubuntu's
+last branch for them, but the images do not support them (torch 2.14.1 for CUDA 13.0 starts at
+compute capability 7.5; `inventory.sh --vm` stops). `--driver open|proprietary` overrides the
+choice. Ubuntu's
 `nvidia-persistenced` unit starts with `--no-persistence-mode`, so the script installs its own unit
 with persistence on. The power limit is left alone; gpu-steward sets it from `capacity.yaml` (M4b).
 
@@ -315,10 +367,12 @@ Toolkit 1.20.2** (NVIDIA's apt repository, key `C95B 321B 61E8 8C18 09C4 F759 DD
 checked; `--nct-version latest` for a newer one), `nvidia-ctk runtime configure --runtime=docker`,
 and a CDI spec (`/var/run/cdi/nvidia.yaml`, kept fresh by `nvidia-cdi-refresh`).
 
-The self-check prints PASS/FAIL for: `nvidia-smi` in the VM, driver R580+, persistence mode, Docker
+The self-check prints PASS/FAIL for: `nvidia-smi` in the VM, driver R580+, the loaded NVIDIA module
+and the installed libraries being one version, no automatic upgrades, persistence mode, Docker
 29.x, Compose v5, runc >= 1.6.0, toolkit >= 1.20.2, the CDI spec,
 `docker run --rm --gpus all nvidia/cuda:12.8.1-base-ubuntu24.04@sha256:133c... nvidia-smi`, the same
-through CDI (`--device nvidia.com/gpu=all`), chrony, directories, mounts, secrets and
+through CDI (`--device nvidia.com/gpu=all`), chrony, directories, mounts (Docker's data on the
+`sl-docker` disk), secrets, the Tailscale guard, Tailscale's tag (once joined) and
 `brainctl versions`.
 
 Then fill in the GPU part of the tier file and bring it home, going through your laptop (the brain
@@ -334,9 +388,11 @@ sudo /opt/selflearning/infra/proxmox/inventory.sh --vm   # adds vram_mib, comput
 scp sl@<brain>:/opt/selflearning/config/tier.yaml selflearning/config/ && git -C selflearning add config/tier.yaml
 ```
 
-Commit it on your laptop (the brain gets no write access to the repository). On a card older than
-RTX 30 (compute capability below 8.0) it says `bf16: false` and `lora_dtype: fp16`; the smoke test
-then runs with fp16 (plan, M0).
+Commit it on your laptop (the brain gets no write access to the repository). On a Turing card
+(RTX 20, GTX 16, T4: compute capability 7.5) it says `bf16: false` and `lora_dtype: fp16`; the smoke
+test then runs with fp16 (plan, M0). Anything older (Pascal, Volta) ends with `STOP` and exit
+status 3: the file is written, but the images have no kernels for the card, so do not build them;
+tell Claude (docs/M0-RUNBOOK.md, step 12).
 
 **Passthrough must survive 5 reboots** (M0 "done when"): `for i in 1 2 3 4 5` reboot the brain
 (`qm reboot 101` on the host) and run `nvidia-smi` in it after each boot.
@@ -350,9 +406,9 @@ self-check with `--runc-min 1.5.3` and note it in `docs/decisions/`.
 ## 12. UPS (NUT)
 
 ```bash
-./setup-nut.sh                       # shows the configuration
-nut-scanner -U                       # after the first --apply: is the UPS found? which driver?
-./setup-nut.sh --apply [--driver usbhid-ups]
+./setup-nut.sh                       # shows the configuration (installs nothing)
+./setup-nut.sh --apply               # installs NUT and prints "nut-scanner -U": is the UPS found? which driver?
+./setup-nut.sh --apply --driver <driver from the scan>   # only if the scan names another driver
 ```
 
 The host runs the driver, `upsd` (on localhost and its LAN address) and `upsmon` as primary. "Low
@@ -428,13 +484,18 @@ unplugged, boot, look, delete:
 vzdump 103 --storage pbs --mode snapshot
 pvesm list pbs | grep vm/103                               # pick the newest volume id
 qmrestore <volume id> 999 --storage local-zfs --unique 1
-qm set 999 --net0 virtio,bridge=sbxvlan,link_down=1 --delete net1 --onboot 0
+qm set 999 --onboot 0 --net0 virtio,bridge=sbxvlan,link_down=1 --delete net1   # BEFORE the first start
 qm start 999 && qm terminal 999                            # it boots; then:
 qm stop 999 && qm destroy 999 --purge
 ```
 
-For a restored **brain**, remove the GPU before starting the copy (`qm set 999 --delete hostpci0`):
-the real brain owns it.
+Never start a restored copy before that `qm set`: `--unique` gives it new MAC addresses, but
+cloud-init keeps the original's static addresses (a second 10.66.3.30 on sandbox-vlan), the restore
+brings back its firewall file, and `onboot=1` would start it again after every host reboot. A
+restored **brain** needs more, because it also carries the brain's LAN, gov-link, exam-link and
+sandbox-vlan addresses, its Tailscale identity and the GPU:
+`qm set 999 --onboot 0 --delete hostpci0,net1,net2,net3 --net0 virtio,bridge=sbxvlan,link_down=1`
+before its first start, and never plug it back in.
 
 ## 14. The governor's Proxmox token
 
@@ -454,27 +515,80 @@ brain, `VM.PowerMgmt` includes reboot and suspend. The brain itself gets no Prox
 
 ## 15. Tailscale (brain and governor)
 
+The brain must never reach the governor (approval page, ntfy, SSH) or your other devices over
+Tailscale; it talks to the governor on gov-link only. Two layers hold that, and the order matters:
+
+1. **The tailnet policy, first.** Every device's Tailscale enforces it, so it holds even against a
+   compromised brain. In the admin console (Access controls), merge the following into the policy
+   file, and **delete the default rule that allows everything** (`{"action": "accept", "src":
+   ["*"], "dst": ["*:*"]}`, or its newer form `"grants": [{"src": ["*"], "dst": ["*"], "ip":
+   ["*"]}]`); while it is there, every device reaches every other one, the brain included. The
+   first rule below keeps your own devices reaching each other; keep or add any other rules your
+   devices need.
+
+   ```jsonc
+   {
+     "tagOwners": {
+       "tag:sl-brain":    ["autogroup:admin"],
+       "tag:sl-governor": ["autogroup:admin"]
+     },
+     "acls": [
+       // Your own devices keep reaching each other (instead of the default allow-all rule).
+       {"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]},
+       // Your devices reach face and eeg on the brain, and SSH.
+       {"action": "accept", "src": ["autogroup:member"], "dst": ["tag:sl-brain:22,8443,8444"]},
+       // Your devices reach the approval page, ntfy and SSH on the governor.
+       {"action": "accept", "src": ["autogroup:member"], "dst": ["tag:sl-governor:22,443,8080"]}
+       // No rule has tag:sl-brain or tag:sl-governor as its source: neither VM may open a
+       // connection to the other one or to any of your devices.
+     ],
+     "tests": [
+       {"src": "tag:sl-brain", "deny": ["tag:sl-governor:22", "tag:sl-governor:443", "tag:sl-governor:8080"]},
+       {"src": "tag:sl-governor", "deny": ["tag:sl-brain:22", "tag:sl-brain:8443"]}
+     ]
+   }
+   ```
+
+   The `tests` make the admin console refuse a later edit that would let the brain reach the
+   governor.
+
+2. **Join as tagged devices** (`tailscale up` prints a login URL; log in as yourself, a tag owner):
+
+   ```bash
+   # [brain]
+   sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --skip-upgrade --with-tailscale
+   sudo tailscale up --hostname=sl-brain --advertise-tags=tag:sl-brain --accept-dns=false --ssh=false
+   # [governor]
+   sudo ./vm/bootstrap-governor.sh --skip-upgrade --with-tailscale
+   sudo tailscale up --hostname=sl-governor --advertise-tags=tag:sl-governor --accept-dns=false --ssh=false
+   ```
+
+   A tagged device belongs to its tag rather than to you, so the policy above applies to it (and
+   tagged devices get key expiry switched off by default). A machine that already joined untagged:
+   admin console, Machines, the machine's menu, Edit ACL tags.
+
+3. **The brain's own guard.** `bootstrap-brain.sh` always installs `sl-tailscale-guard.service`,
+   which loads `table inet sl_tailscale_guard` (`infra/vm/files/sl-tailscale-guard.nft`) before
+   tailscaled starts; tailscaled requires it, so it does not run without it. It drops every new
+   connection leaving through `tailscale0`, from the VM itself and from containers, whatever the
+   policy says; answers to your devices pass. Tailscale's own traffic (WireGuard, DERP, the
+   control plane) leaves through the LAN NIC and is not affected.
+
+PASS: `sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --check-only` shows
+`PASS  Tailscale connected as tag:sl-brain` and
+`PASS  Tailscale guard: a new connection to sl-governor (100.x.y.z) is refused inside this VM`
+(the governor's check shows `PASS  Tailscale connected as tag:sl-governor`). By hand, with the
+governor's Tailscale address from `tailscale status`:
+
 ```bash
-sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --skip-upgrade --with-tailscale   # governor alike
-sudo tailscale up --hostname=sl-brain --accept-dns=false       # opens a login URL
+# [brain]: must print BLOCKED
+timeout 5 bash -c 'exec 3<>/dev/tcp/<governor 100.x address>/22' && echo REACHABLE || echo BLOCKED
+# [laptop]: must connect
+ssh sl@<governor 100.x address>
 ```
 
 Installed from Tailscale's apt repository with log uploads off (`--no-logs-no-support`) and the
-fixed port 41641 the firewall expects. In the Tailscale admin console, tag the two machines and
-allow only your own devices to reach them, for example (adapt to your tailnet policy format):
-
-```json
-{
-  "tagOwners": { "tag:sl": ["autogroup:admin"] },
-  "acls": [
-    { "action": "accept", "src": ["autogroup:member"],
-      "dst": ["tag:sl:22,443,8080,8443,8444"] }
-  ]
-}
-```
-
-Nothing allows `tag:sl` to start connections into your tailnet. Join with
-`sudo tailscale up --advertise-tags=tag:sl ...` once the tag exists.
+fixed port 41641 the firewall expects.
 
 ## 16. Firewall
 
@@ -488,19 +602,31 @@ have their fixed LAN addresses.
 ./setup-firewall.sh --confirm         # otherwise everything is put back after 5 minutes
 ```
 
-`--apply` writes the files with the datacenter firewall still off, checks them with
-`pve-firewall compile` (any warning aborts and restores), arms a 5-minute rollback timer, then
-switches the firewall on, installs the hourly `sl-fw-sync.timer` and runs it once. Your own access
-to the web UI and SSH from the LAN is Proxmox's built-in management rule and stays.
+`--apply` first backs up every file it will replace and arms the rollback: `sl-fw-rollback.timer`
+is a real, enabled systemd timer (a transient `systemd-run` timer would be lost in a reboot, while
+the new rules are stored in `/etc/pve` and would come back). It then writes the files with the
+datacenter firewall still off, checks them with `pve-firewall compile` (any warning aborts and
+restores), switches the firewall on, installs `sl-fw`'s units and the hourly `sl-fw-sync.timer` and
+runs it once. Your own access to the web UI and SSH from the LAN is Proxmox's built-in management
+rule and stays.
+
+- **Locked out?** Wait 5 minutes. Without a console (no iGPU, step 2), you can also power-cycle the
+  PC: until you confirm, the rollback runs 5 minutes after every boot. At a console:
+  `sh /var/backups/selflearning/sl-fw-rollback-latest.sh`, or `pve-firewall stop` (drops every
+  Proxmox firewall rule until the service starts again).
+- **`--confirm` knows what happened.** `/var/lib/selflearning/firewall/state` says `pending`,
+  `confirmed`, `rolled-back` or `aborted`. `--confirm` cancels the rollback only while it is
+  pending; if the rollback already ran it fails and says so (after a first install the firewall
+  is then OFF): run `--apply` again. A new `--apply` refuses while one is still pending.
 
 What the rules do (every VM: `policy_in DROP`, `policy_out DROP`, IP and MAC anti-spoofing on
 every NIC with a fixed address; the rules are IPv4, so the VMs' IPv6 stays link-local):
 
 | VM | Allowed in | Allowed out |
 |---|---|---|
-| sandbox | broker port (8700) from the brain and governor; SSH from the governor (your jump host) | nothing (replies only); update window: DNS, HTTP, HTTPS on the uplink |
-| governor | SSH from `sl_admin`; approval page (443) and ntfy (8080) from the LAN, but nothing from the brain's LAN address; ntfy and artifacts from the brain on gov-link | NTP; Tailscale (control plane, DERP, direct UDP); the host's NUT and API (8006) ports; gov-link, exam-link and broker ports of the brain/sandbox; **ntfy.sh only with the relay on**; update window: HTTP, HTTPS |
-| brain | SSH from `sl_admin`; probe, Postgres, NATS leaf, exporters from the governor on gov-link; llm-eval from the governor on exam-link; face/eeg from the LAN only if you opt in; nothing from the governor's LAN address | DNS to the LAN resolver; NTP and NUT to the host; Tailscale; ntfy and artifacts on the governor; the sandbox broker; update window: HTTP, HTTPS |
+| sandbox | broker port (8700) from the brain and governor; SSH from the governor (your jump host) | nothing (replies only); update window: DNS (to whichever resolver it was given), HTTP, HTTPS on the uplink |
+| governor | SSH from `sl_admin`; approval page (443) and ntfy (8080) from the LAN, but nothing from the brain's LAN address; ntfy and artifacts from the brain on gov-link | DNS to `SL_LAN_DNS`; NTP; Tailscale (control plane, DERP, direct UDP); the host's NUT and API (8006) ports; gov-link, exam-link and broker ports of the brain/sandbox; **ntfy.sh only with the relay on**; update window: DNS, HTTP, HTTPS |
+| brain | SSH from `sl_admin`; probe, Postgres, NATS leaf, exporters from the governor on gov-link; llm-eval from the governor on exam-link; face/eeg from the LAN only if you opt in; nothing from the governor's LAN address | DNS to `SL_LAN_DNS` (the host's resolver by default); NTP and NUT to the host; Tailscale (inside the VM, new connections into the tailnet are dropped: step 15); ntfy and artifacts on the governor; the sandbox broker; update window: DNS, HTTP, HTTPS |
 | host | its management access as Proxmox ships it, plus NTP and NUT from the brain and governor, the API (8006) from the governor, the PBS UI (8007) from `sl_admin`; everything else from the brain and governor is dropped | unchanged |
 
 The brain's other internet access comes in M7 (the fetch proxy, its only route out), as one more
@@ -516,13 +642,24 @@ map) into the IP set `sl_tailscale`, and `ntfy.sh` into `sl_ntfy_relay`. Address
 ```bash
 sl-fw window open brain --minutes 90    # brain | governor | sandbox | all; closes by itself
 sl-fw window close brain
-sl-fw status
+sl-fw status                            # what is open, until when, and whether the safety net is on
 ```
+
+A window closes by itself even when things go wrong. `sl-fw` writes its deadline to
+`/var/lib/selflearning/sl-fw/window-<vm>` and arms its closing timer before it opens anything.
+`sl-fw-reconcile.timer` (every 10 minutes) closes any window that is past its deadline, any window
+a failed close left open (the close retries), and any window opened outside `sl-fw` (ticked in the
+web UI: no deadline). `sl-fw-boot.service` closes every window at boot, before the VMs start,
+because the closing timer does not survive a reboot. The sandbox's uplink is unplugged with
+`qm set --skiplock`, so a backup holding the VM's lock cannot keep it plugged in.
+`setup-host.sh` installs these units (`sl-fw install-units`), and `sl-fw window open` reinstalls
+them if they are missing.
 
 **iPhone relay** (instant pushes on iOS through ntfy.sh, which sees only message ids and the
 neutral preview): `sl-fw relay on` / `sl-fw relay off`. **face and eeg on the LAN** (default:
 Tailscale only): `sl-fw lan-face on` / `off`. All changes are logged in `/var/log/sl-fw.log`; the
-same rules can be ticked in the web UI (VM → Firewall, comments starting with `sl:`).
+same rules can be ticked in the web UI (VM → Firewall, comments starting with `sl:`), but a window
+ticked there has no deadline and is closed by the next check.
 
 Ports marked provisional in `defaults.env` (broker, probe, ntfy, artifacts, exam) are fixed in
 M1/M4a; change them in `/etc/selflearning/proxmox.env` and re-run `setup-firewall.sh --apply`.
@@ -541,7 +678,8 @@ them. Do the drill once now.
 - [ ] the bootstrap self-checks are all PASS (or the runc exception is recorded)
 - [ ] a PBS backup restores into a scratch VM
 - [ ] a UPS pull is seen by the brain after 2 minutes, and the 30 % shutdown is orderly
-- [ ] chrony is synchronised on the host and in every VM; Tailscale reaches brain and governor only
+- [ ] chrony is synchronised on the host and in every VM; over Tailscale your devices reach the brain
+  and the governor, and the brain reaches neither the governor nor your devices (step 15)
 - [ ] `sl-kill` drill done
 - [ ] `brainctl bench` has written `config/capacity.yaml` and 2B and 4B pass the smoke test
   (the trainer and llama.cpp images, `fetch-models.sh` and `brainctl` live elsewhere in this repo)
@@ -568,11 +706,20 @@ does, and the self-checks catch most problems.
 - **Debian 13 cloud image:** the file name `debian-13-genericcloud-amd64.qcow2`, its `SHA512SUMS`
   (no signature is checked), and its network stack (the sandbox's `sl-uplink` handles
   systemd-networkd, dhcpcd and dhclient).
-- **`proxmox-boot-tool status` wording** used to tell systemd-boot from GRUB (`--bootloader` overrides).
+- **Bootloader detection:** `efibootmgr -v` (`BootCurrent`) first, then the per-ESP lines of
+  `proxmox-boot-tool status`, as Proxmox's admin guide and its `pve8to9` check read them; the logic
+  was tested here against sample outputs only. `cat /proc/cmdline` after the reboot is the proof
+  (`--bootloader` overrides the detection).
 - **Tailscale:** the repository key is printed, not pinned; compare it with tailscale.com. The list
   file format follows Tailscale's installer. Firewall: control plane and DERP by resolved address,
   STUN 3478, direct UDP 41641; if a peer connects only through DERP, that is the address set lagging
-  (run `sl-fw sync`).
+  (run `sl-fw sync`). The tailnet policy in step 15 (`tagOwners`, `acls` with `autogroup:self`,
+  `tests`) follows Tailscale's documented policy syntax, but tailscale.com could not be reached from
+  the build container: if the admin console rejects a line, adapt it there and keep the meaning (no
+  rule whose source is a SelfLearning tag, no allow-all rule). The brain's guard was tested in a
+  network namespace on a TUN device named `tailscale0` (new UDP refused with EPERM, TCP connects time
+  out, loopback unaffected), not against a running tailscaled; the self-check repeats the test on
+  the box.
 - **PBS 4 commands** (repository line, `proxmox-backup-manager` syntax) follow the PBS 3 manual;
   check against the PBS 4 documentation.
 - **NUT driver:** `usbhid-ups` fits most USB UPSes; `nut-scanner -U` tells you. Whether your UPS
@@ -586,3 +733,9 @@ does, and the self-checks catch most problems.
 - The firewall files were parsed with the real `pve-firewall` code (Proxmox's current source) in the
   build container: 62 rules, no errors, no warnings. Whether they behave as intended is checked on
   the box by the isolation tests (plan, section 14).
+- **Timers and windows:** `sl-fw` (windows, deadlines, reconcile, boot close, retries after a failed
+  close) and `setup-firewall.sh` (rollback timer, `--confirm` states) were run here against fake
+  `pvesh`, `qm`, `systemctl` and `pve-firewall` commands. The timer settings follow systemd's own
+  documentation and source (a timer started after its `OnBootSec=` point fires at once, so only
+  `OnActiveSec=` is used for the rollback, and `OnActiveSec=` counts again from the boot because
+  the timer is enabled).

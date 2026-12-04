@@ -14,7 +14,7 @@ policy_out: ACCEPT
 [ALIASES]
 sl_lan @SL_LAN_CIDR@ # your LAN
 sl_admin @SL_ADMIN_CIDR@ # devices allowed to SSH into the VMs
-sl_lan_dns @SL_LAN_DNS@ # DNS resolver on the LAN
+sl_lan_dns @SL_LAN_DNS@ # DNS resolver (the host's own by default)
 sl_host_lan @SL_HOST_LAN_IP@ # this Proxmox host
 sl_brain_lan @SL_BRAIN_LAN_IP@ # brain VM, LAN
 sl_governor_lan @SL_GOVERNOR_LAN_IP@ # governor VM, LAN
@@ -38,6 +38,7 @@ OUT ACCEPT -p udp -dest +dc/sl_tailscale -dport 3478 # STUN
 OUT ACCEPT -p udp -sport @SL_TAILSCALE_PORT@ # direct WireGuard to your devices
 IN ACCEPT -p udp -dport @SL_TAILSCALE_PORT@ # direct WireGuard from your devices
 
-[group sl-updates] # update window: package and image downloads over HTTP(S), anywhere
+[group sl-updates] # update window: name lookups and package and image downloads over HTTP(S), anywhere
+OUT DNS(ACCEPT) # whichever resolver the VM was given (cloud-init, or DHCP on the sandbox's uplink)
 OUT ACCEPT -p tcp -dport 80 # apt mirrors
 OUT ACCEPT -p tcp -dport 443 # apt, Docker registries, model downloads

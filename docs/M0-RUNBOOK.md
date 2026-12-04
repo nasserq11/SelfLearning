@@ -81,26 +81,38 @@ cd /root/selflearning/infra/proxmox
 apt-get dist-upgrade            # never plain "apt upgrade" on Proxmox; reboot if a new kernel came
 nano /etc/selflearning/proxmox.env
 #   set SL_BRAIN_LAN="192.168.1.51/24" and SL_GOVERNOR_LAN="192.168.1.52/24"
+#   check SL_LAN_DNS: the host's own resolver; the VMs may send DNS only there
 #   optional: SL_ADMIN_CIDR="<your laptop's address>/32"
 ```
 
+`SL_LAN_DNS` is the first IPv4 `nameserver` of the host's `/etc/resolv.conf` (else the gateway).
+The brain and governor get it through cloud-init and the firewall lets them send DNS only there,
+so if your LAN's DNS is somewhere else (a Pi-hole, AdGuard), put that address here now, before the
+VMs are created.
+
 PASS: `cat /sys/module/zfs/parameters/zfs_arc_max` prints `3221225472`; `chronyc tracking`
 shows `Leap status     : Normal`; `apt-get update` no longer errors about the enterprise
-repository.
+repository; `systemctl is-enabled sl-fw-reconcile.timer sl-fw-boot.service` prints `enabled`
+twice (they close update windows on time, also after a reboot).
 
 ## 5. Hand the GPU to vfio and take the host inventory `[host]`
 
 ```bash
-./setup-vfio.sh                 # shows the card's functions, ids and every file it would write
+./setup-vfio.sh                 # shows the card's functions, ids, the bootloader and every file it would write
 ./setup-vfio.sh --apply         # type yes; then:
 reboot
 cd /root/selflearning/infra/proxmox
+cat /proc/cmdline               # must contain iommu=pt
 lspci -nnk -s 01:00             # use your GPU's address from the report
 ./inventory.sh --host           # writes /root/selflearning/config/tier.yaml
 nano ../../config/tier.yaml     # set psu_watts: to your power supply's rating, e.g. 750
 ```
 
 PASS:
+- `setup-vfio.sh` printed `bootloader: systemd-boot (efibootmgr: ...)` or `bootloader: grub (...)`
+  (GRUB when Secure Boot is on), and after the reboot `/proc/cmdline` contains `iommu=pt`. If it
+  does not, the bootloader was misjudged: run `efibootmgr -v`, then `./setup-vfio.sh --apply
+  --bootloader grub` (or `systemd-boot`) and reboot.
 - `lspci -nnk` shows `Kernel driver in use: vfio-pci` for **every** function of the card.
 - The inventory report shows `VT-x available` or `AMD-V available`, `IOMMU ... enabled: N groups`
   and `GPU group is isolated (only the card's own functions and bridges): passthrough OK`, and
@@ -110,6 +122,9 @@ PASS:
 
 If it says `GPU group is NOT isolated`: move the card to the other x16 slot (usually the one wired
 to the CPU), update the BIOS, set IOMMU to "Enabled", reboot, and run the inventory again.
+
+If it says `WARNING: the images need compute capability 7.5 (Turing) or newer`, the card looks like
+a Pascal or Volta: stop here and tell Claude (step 12 explains why).
 
 ## 6. Networks `[host]`
 
@@ -141,7 +156,10 @@ and `installed /var/lib/vz/template/iso/debian-13-genericcloud-amd64.qcow2 (sha5
 ```
 
 PASS: each ends with `created VM <id> (<name>)`; `qm list` shows 101 brain, 102 governor and
-103 sandbox `running`; `qm config 101 | grep hostpci0` shows your GPU with `pcie=1`.
+103 sandbox `running`; `qm config 101 | grep hostpci0` shows your GPU with `pcie=1`, and
+`qm config 101 | grep scsi6` shows the Docker disk (`serial=sl-docker,backup=0`). On a CPU with
+fewer than 14 threads the brain script says `the brain gets N vCPUs instead of 14`: that is
+expected (Proxmox cannot start a VM with more vCPUs than the host has threads).
 
 ## 9. Bootstrap the governor and the sandbox
 
@@ -183,8 +201,10 @@ sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --skip-upgrade --ntp-server <
 ```
 
 `--format-disks` formats only **blank** data disks (found by serial: `sl-pg`, `sl-pgbr`,
-`sl-models`, `sl-corpus`, `sl-zim`); a disk that holds anything is never touched. The first
-run may warn `the nvidia module does not load yet (new kernel?)`: that is what the reboot is for.
+`sl-models`, `sl-corpus`, `sl-zim`, `sl-docker`); a disk that holds anything is never touched.
+Docker's disk is mounted at `/var/lib/docker` and `/var/lib/containerd` before Docker is
+installed. The first run may warn `the nvidia module does not load yet (new kernel?)`: that is
+what the reboot is for.
 
 PASS: the second run ends with `== all checks passed ==` (apart from the runc exception in
 step 9), including:
@@ -192,6 +212,8 @@ step 9), including:
 ```text
 PASS  nvidia-smi in the VM: NVIDIA ...
 PASS  NVIDIA driver 580.xx (R580+)
+PASS  NVIDIA kernel module and libraries match (580.xx)
+PASS  no automatic upgrades (driver and kernel change only in your update windows)
 PASS  persistence mode on (nvidia-persistenced)
 PASS  Docker Engine 29.x (want 29.x)
 PASS  docker compose version 5.x (want v5)
@@ -201,14 +223,23 @@ PASS  docker run --gpus all nvidia/cuda:12.8.1-base-ubuntu24.04@sha256:133c... n
 PASS  docker run --device nvidia.com/gpu=all (CDI) nvidia-smi -L
 PASS  chrony synchronised
 PASS  directories under /srv/selflearning
-PASS  disk sl-pg mounted on /srv/selflearning/data/postgres     (and sl-pgbr, sl-models, sl-corpus, sl-zim)
+PASS  disk sl-pg mounted on /srv/selflearning/data/postgres     (and sl-pgbr, sl-models, sl-corpus, sl-zim, sl-docker)
+PASS  Docker and containerd data on the sl-docker disk (...G free)
 PASS  secrets in /etc/selflearning/secrets (0700, 5 llama-server keys 0600)
+PASS  Tailscale guard loaded and enabled (no new connections out through tailscale0)
 PASS  brainctl (/opt/selflearning/.venv, uv 0.11.32): brainctl versions
 ```
 
 The two `docker run ... nvidia-smi` lines are the plan's "nvidia-smi works in the VM and in a
 container". `brainctl` is installed by this script at `/usr/local/bin/brainctl`; run it with
 `sudo` (it drives Docker and writes to `/srv/selflearning/run` and `/opt/selflearning/config`).
+
+**The brain never updates itself.** The bootstrap switches Ubuntu's automatic upgrades off: an
+NVIDIA driver update without a reboot breaks every CUDA program ("Driver/library version
+mismatch") until the next boot. Update it by hand, in an update window once the firewall is on:
+`sudo apt-get update && sudo apt-get full-upgrade && sudo reboot`, then
+`sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --check-only` and the smoke test of step 16
+(infra/proxmox/README.md, step 11).
 
 ## 11. Passthrough survives 5 reboots `[host]`
 
@@ -238,10 +269,20 @@ compute capability, then `tier g12` (or `g16`/`g24`) and `bf16 true, LoRA dtype 
 `bf16 false, LoRA dtype fp16`), and `inventory: wrote /opt/selflearning/config/tier.yaml`. The
 file now says `measured_in: brain-vm` and still has your `psu_watts`.
 
-A card older than RTX 30 (compute capability below 8.0) gets `bf16: false` and
+A Turing card (RTX 20, GTX 16, T4: compute capability 7.5) gets `bf16: false` and
 `lora_dtype: fp16`. That is expected: the smoke test then trains in fp16, and if the Unsloth
-image fails, brainctl repeats the test in the plain PEFT/TRL image by itself (step 16). A
-Pascal (6.x) or Volta (7.0) card also needs its number added to the CUDA build (step 15).
+image fails, brainctl repeats the test in the plain PEFT/TRL image by itself (step 16).
+
+**Older cards stop here.** Pascal (6.x) and Volta (7.0) end the inventory with
+`STOP: SelfLearning's images support compute capability 7.5 ...` and exit status 3 (the tier
+file is still written). The images take torch 2.14.1 for CUDA 13.0 (its CUDA 13 builds are the
+only ones with Blackwell kernels), which has kernels for 7.5 and newer only (torch 2.14.1 has no
+CUDA 12.8 build at all); Unsloth also needs Triton, which PyTorch allows only from 7.0. Both smoke tests
+would fail after hours of builds. Do not go on with steps 13-17: tell Claude. The way forward is
+a Turing-or-newer card, or a recorded toolchain decision: torch 2.14.1 from PyTorch's CUDA 12.6
+index still has Pascal and Volta kernels, so the plain PEFT/TRL image can be built with
+`sudo docker/build.sh --torch-cuda-index https://download.pytorch.org/whl/cu126 trainer-peft`,
+with `61` or `70` added to `[llama_cpp].cuda_architectures` for llama.cpp (fp16 only, no Unsloth).
 
 ## 13. Pin the base images and build the llama.cpp CPU image `[brain]`
 
@@ -310,21 +351,23 @@ sudo docker/build.sh llama-cpp-cuda trainer-peft trainer distill
 ```
 
 The CUDA build compiles for Turing, Ampere, Ada and Blackwell (`75;86;89;120`) and takes 30-60
-minutes. For a Pascal or Volta card, change `cuda_architectures` in `[llama_cpp]` of the lock
-to include `61` or `70` first (or use `--cuda-archs auto`).
+minutes. The images live on the brain's own Docker disk (`sl-docker`); `sudo docker system df`
+shows how full it is, and `sudo docker builder prune` frees the build cache if you ever need the
+space (the next CUDA build then takes its full time again).
 
 PASS: it ends with four lines, one per image (`selflearning/llama-cpp:b12973-cuda`,
 `selflearning/trainer:2026.11.13-peft`, `selflearning/trainer:2026.11.13`,
 `selflearning/distill:trl-1.19.0`), each with an image id. The builds check themselves and
 stop on any mismatch: `pip check`, torch exactly 2.14.1 built for the CUDA of its index,
 Unsloth exactly 2026.11.13, TRL exactly 1.19.0 in distill. To see the versions yourself:
-`sudo docker run --rm --entrypoint python selflearning/trainer:2026.11.13-peft -c "import torch; print(torch.__version__, torch.version.cuda)"`
-prints `2.14.1+cu128 12.8`.
+`sudo docker run --rm --gpus all --entrypoint python selflearning/trainer:2026.11.13-peft -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_arch_list())"`
+prints `2.14.1+cu130 13.0 ['sm_75', 'sm_80', 'sm_86', 'sm_90', 'sm_100', 'sm_120']`.
 
-If a trainer build stops with `No matching distribution found for torch==2.14.1`: the PyTorch
-CUDA 12.8 index has no 2.14.1 build (this could not be checked from the cloud). Send Claude
-that line; the fix is to move `[python.images].torch_cuda_index` to `.../cu130` together with
-the xformers pin, which needs the requirement files regenerated.
+torch comes from PyTorch's CUDA 13.0 index: torch 2.14.1 has no CUDA 12.8 build (checked in
+PyTorch's release build matrix), which is why the oldest supported card is Turing (step 12) and
+why the driver must be R580+ (step 10 checks it). The Unsloth image may print
+`Unsloth: xformers does not load with torch 2.14.1 ...`: xformers 0.0.35 is a CUDA 12 build that
+Unsloth requires to be installed; it then uses PyTorch's SDPA instead, which is fine.
 
 ## 16. Smoke tests: 2B and 4B `[brain]`
 
@@ -388,11 +431,11 @@ internet except in update windows (`sl-fw window open brain --minutes 120`).
 
 | What | Commands (details: infra/proxmox/README.md) | PASS |
 |---|---|---|
-| UPS (README 12) | `[host]` `./setup-nut.sh`, `nut-scanner -U`, `./setup-nut.sh --apply [--driver usbhid-ups]`; copy `/root/selflearning-secrets/nut-monitor.password` to brain and governor; `[brain]` `sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --skip-upgrade --nut-server <host LAN> --nut-password-file ~/nut-monitor.password` (governor alike) | the self-check shows `PASS  NUT: ups@<host> answers`. **Drill:** pull the UPS's mains plug: `upsc ups@localhost ups.status` on the host shows `OB`, and after 2 minutes `cat /srv/selflearning/run/ups/state` on the brain shows `onbatt-2min`; plug back in and it shows `online` |
-| Backups (README 13) | install PBS 4 (on this host with the separate disk, or on a NAS), add it as storage `pbs`, then the restore test: `vzdump 103 --storage pbs --mode snapshot` and `qmrestore <volume id> 999 --storage local-zfs --unique 1` | the restored VM 999 boots (`qm start 999 && qm terminal 999`); then `qm stop 999 && qm destroy 999 --purge` |
+| UPS (README 12) | `[host]` `./setup-nut.sh` (shows the configuration, installs nothing), then `./setup-nut.sh --apply` (installs NUT and prints the `nut-scanner -U` result), then `./setup-nut.sh --apply --driver <driver>` only if the scan names another driver than `usbhid-ups`; copy `/root/selflearning-secrets/nut-monitor.password` to brain and governor; `[brain]` `sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --skip-upgrade --nut-server <host LAN> --nut-password-file ~/nut-monitor.password` (governor alike) | the self-check shows `PASS  NUT: ups@<host> answers`. **Drill:** pull the UPS's mains plug: `upsc ups@localhost ups.status` on the host shows `OB`, and after 2 minutes `cat /srv/selflearning/run/ups/state` on the brain shows `onbatt-2min`; plug back in and it shows `online` |
+| Backups (README 13) | install PBS 4 (on this host with the separate disk, or on a NAS), add it as storage `pbs`, then the restore test: `vzdump 103 --storage pbs --mode snapshot`, `qmrestore <volume id> 999 --storage local-zfs --unique 1`, and **before the first start** `qm set 999 --onboot 0 --net0 virtio,bridge=sbxvlan,link_down=1 --delete net1` (the copy keeps the sandbox's static address 10.66.3.30 and would start again after every host reboot) | the restored VM 999 boots (`qm start 999 && qm terminal 999`); then `qm stop 999 && qm destroy 999 --purge` |
 | Governor token (README 14) | `./setup-governor-token.sh` (`--storage none` if PBS is not set up yet); copy the env file into the governor as `/etc/selflearning/secrets/proxmox-api.env` and delete the host copy | the test `curl` from the governor returns the brain's status JSON |
-| Tailscale (README 15) | `sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --skip-upgrade --with-tailscale`, then `sudo tailscale up --hostname=sl-brain --accept-dns=false` (governor alike) and the tailnet ACL from the README | `tailscale status` lists brain and governor; only your own devices reach them |
-| Firewall (README 16) | `[host]` `./setup-firewall.sh`, `./setup-firewall.sh --apply` (type yes), open a **new** SSH session and reload the web UI, then `./setup-firewall.sh --confirm` | the new session works; without `--confirm` everything is put back after 5 minutes; `sl-fw status` lists the rules |
+| Tailscale (README 15) | **first** the tailnet policy from the README in the admin console (tags `tag:sl-brain` and `tag:sl-governor`, no rule with them as the source, and the default allow-all rule deleted); then `[brain]` `sudo /opt/selflearning/infra/vm/bootstrap-brain.sh --skip-upgrade --with-tailscale` and `sudo tailscale up --hostname=sl-brain --advertise-tags=tag:sl-brain --accept-dns=false --ssh=false`; `[governor]` the same with `bootstrap-governor.sh`, `sl-governor` and `tag:sl-governor` | the brain's `--check-only` shows `PASS  Tailscale connected as tag:sl-brain` and `PASS  Tailscale guard: a new connection to sl-governor (...) is refused inside this VM`; on the brain `timeout 5 bash -c 'exec 3<>/dev/tcp/<governor 100.x>/22' && echo REACHABLE \|\| echo BLOCKED` prints `BLOCKED`, while `ssh sl@<governor 100.x>` from your laptop connects |
+| Firewall (README 16) | `[host]` `./setup-firewall.sh`, `./setup-firewall.sh --apply` (type yes), open a **new** SSH session and reload the web UI, then `./setup-firewall.sh --confirm`. Locked out with no console: wait 5 minutes, or power-cycle the PC (until you confirm, the rollback also runs 5 minutes after a boot) | the new session works and `--confirm` says `rollback cancelled: the firewall of run ... stays ON` (if it says `too late: the rollback already ran`, run `--apply` again); `sl-fw status` lists the rules, shows any open window with its closing time, and `safety net: ... enabled` |
 | Kill switch (README 17, KILLSWITCH.md) | `[host]` `sl-kill --dry-run "drill"`, then `sl-kill "drill"`, `sl-kill --status`, `sl-kill --undo`, `qm start 103; qm start 101` | `--status` shows brain and sandbox `stopped, onboot=0` and the governor user `DISABLED`; after `--undo` both are startable again |
 
 ## 19. Commit the measurements `[laptop]`
@@ -444,7 +487,8 @@ governor's token file or the NUT password.
 - [ ] the bootstrap self-checks are PASS (or the runc exception is recorded)
 - [ ] a PBS backup restores into a scratch VM (step 18)
 - [ ] a UPS pull is seen by the brain after 2 minutes, and the 30% shutdown is orderly (step 18)
-- [ ] 2B and 4B pass the smoke test (step 16); on a card older than RTX 30 with fp16
+- [ ] 2B and 4B pass the smoke test (step 16); on a Turing card (RTX 20, GTX 16) with fp16
+- [ ] over Tailscale the brain reaches neither the governor nor your devices (step 18)
 - [ ] `config/capacity.yaml` is committed (steps 17 and 19)
 - [ ] the kill-switch drill is done (step 18)
 
@@ -458,7 +502,11 @@ YAML files parse; the image requirement files reproduce exactly from the lock an
 steps on `ping -> pong-7f3a`, the pinned converter under llama.cpp's own Python pins,
 llama-server with `--lora-init-without-apply`, sentinel at 1.0 and not at 0.0) and the bench
 plumbing on a tiny random CPU model; the tier file that `inventory.sh` writes passes brainctl's
-schema; the base-image digests match Docker Hub.
+schema; the base-image digests match Docker Hub. Also checked: torch 2.14.1's CUDA builds in
+PyTorch's own release matrix (12.6, 13.0 and 13.2; no 12.8), the rendered firewall with the real
+`pve-firewall` parser, the brain's Tailscale guard on a TUN device in a network namespace, and
+`sl-fw` and `setup-firewall.sh` (windows, deadlines, reboots, rollback states) against fake
+Proxmox and systemd commands.
 
 Only the box can show: the GPU, VRAM, speed and temperatures, the CUDA image, the trainer images
 on CUDA (including Unsloth), the real model downloads, passthrough, PBS, the UPS, the firewall

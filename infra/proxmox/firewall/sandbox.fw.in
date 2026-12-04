@@ -25,5 +25,4 @@ IN ACCEPT -i net0 -source dc/sl_brain_sbx -p tcp -dport @SL_PORT_BROKER@ # the b
 IN ACCEPT -i net0 -source dc/sl_governor_sbx -p tcp -dport @SL_PORT_BROKER@ # the governor's examiner
 IN SSH(ACCEPT) -i net0 -source dc/sl_governor_sbx # your SSH, through the governor (ssh -J)
 IN Ping(ACCEPT) -i net0 -source dc/sl_governor_sbx
-|OUT DNS(ACCEPT) -i net1 -dest dc/sl_lan_dns # sl:window name lookups during an update window
-|GROUP sl-updates -i net1 # sl:window apt and image pulls (sl-fw window open sandbox)
+|GROUP sl-updates -i net1 # sl:window DNS, apt and image pulls (sl-fw window open sandbox)

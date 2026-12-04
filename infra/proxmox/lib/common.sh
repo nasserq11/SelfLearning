@@ -120,6 +120,18 @@ sl_cidr_network() {
 	printf '%d.%d.%d.%d/%d\n' $(((n >> 24) & 255)) $(((n >> 16) & 255)) $(((n >> 8) & 255)) $((n & 255)) "$prefix"
 }
 
+# First IPv4 nameserver of the host's resolv.conf that is not a loopback stub.
+sl_host_dns() {
+	local f="${SL_RESOLV_CONF:-/etc/resolv.conf}" ns
+	[[ -r "$f" ]] || return 0
+	while read -r ns; do
+		if sl_is_ipv4 "$ns" && [[ "$ns" != 127.* && "$ns" != 0.* ]]; then
+			printf '%s\n' "$ns"
+			return 0
+		fi
+	done < <(awk '$1 == "nameserver" {print $2}' "$f")
+}
+
 # Fill SL_HOST_LAN_IP, SL_LAN_CIDR, SL_LAN_GW, SL_LAN_DNS and SL_ADMIN_CIDR
 # from the host's LAN bridge when they are not configured.
 sl_detect_lan() {
@@ -144,6 +156,10 @@ sl_detect_lan() {
 			sl_die "cannot detect the LAN on $SL_BR_LAN; set SL_HOST_LAN_IP, SL_LAN_CIDR and SL_LAN_GW in $SL_SITE_ENV"
 		fi
 	fi
+	# DNS: the host's own resolver, which is also what Proxmox's cloud-init gives a VM
+	# without --nameserver (qemu-server Cloudinit.pm get_dns_conf); the gateway only if the
+	# host has no IPv4 resolver configured.
+	[[ -n "$SL_LAN_DNS" ]] || SL_LAN_DNS="$(sl_host_dns)"
 	[[ -n "$SL_LAN_DNS" ]] || SL_LAN_DNS="$SL_LAN_GW"
 	[[ -n "$SL_ADMIN_CIDR" ]] || SL_ADMIN_CIDR="$SL_LAN_CIDR"
 	sl_is_ipv4 "$SL_HOST_LAN_IP" || sl_die "SL_HOST_LAN_IP '$SL_HOST_LAN_IP' is not an IPv4 address"

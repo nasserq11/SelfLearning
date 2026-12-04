@@ -10,7 +10,7 @@
 #   sl-fw install-units         install the systemd units that close windows (idempotent)
 #   sl-fw status
 #
-# An update window enables the VM's rules tagged "sl:window" (HTTP/HTTPS out,
+# An update window enables the VM's rules tagged "sl:window" (DNS, HTTP, HTTPS out,
 # for apt and image pulls) and, for the sandbox, plugs in its update uplink
 # (net1 link_down=0). Every window closes by itself:
 #   - its deadline is written to /var/lib/selflearning/sl-fw/ before anything opens,
@@ -304,7 +304,7 @@ install_units() {
 			printf '[dry-run] write %s:\n' "$UNIT_DIR/$u" >&2
 			unit_text "$u" | sed 's/^/    | /' >&2
 		done
-		printf '[dry-run] systemctl daemon-reload; systemctl enable --now sl-fw-reconcile.timer; systemctl enable sl-fw-boot.service\n' >&2
+		printf '[dry-run] systemctl daemon-reload; systemctl enable sl-fw-reconcile.timer; systemctl restart sl-fw-reconcile.timer; systemctl enable sl-fw-boot.service\n' >&2
 		return 0
 	fi
 	if [[ "$SELF" != "$INSTALLED" ]] && ! cmp -s -- "$SELF" "$INSTALLED"; then
@@ -319,7 +319,9 @@ install_units() {
 		fi
 	done
 	systemctl daemon-reload
-	systemctl enable --now sl-fw-reconcile.timer
+	systemctl enable sl-fw-reconcile.timer
+	# (Re)start it so a changed schedule applies now; its first run is 5 min away.
+	systemctl restart sl-fw-reconcile.timer
 	# Enabled only: starting it now would close every window.
 	systemctl enable sl-fw-boot.service
 	log "safety net installed: sl-fw-reconcile.timer (every 10 min) and sl-fw-boot.service (at boot)"
