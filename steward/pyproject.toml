@@ -1,0 +1,10 @@
+[project]
+name = "steward"
+version = "0.0.0"
+description = "SelfLearning gpu-steward: the systemd service that alone switches the GPU mode; built in M4b"
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.11,<0.14"]
+build-backend = "uv_build"

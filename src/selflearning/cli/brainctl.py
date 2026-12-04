@@ -1,0 +1,388 @@
+"""brainctl: SelfLearning's command-line tool (docs/PLAN.md, section 12).
+
+M0 commands:
+  smoke-test   the LoRA compatibility smoke test of one base model
+  bench        the capacity bench; writes config/capacity.yaml
+  versions     print infra/versions.lock
+  selftest     arrives in M1
+
+Runners (--runner): `docker` runs the pinned images named in infra/versions.lock
+[local_images] (the brain VM); `local` runs `python -m trainer` with this Python and a
+local llama.cpp build (the cloud container, or a shell inside an image). `auto` picks
+docker when the docker CLI works and the trainer image exists, else local.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from .paths import (
+    CAPACITY_FILE,
+    LOCK_FILE,
+    MODELS_DIR,
+    RUN_DIR,
+    TIER_FILE,
+    find_repo_root,
+    gguf_path,
+    hf_dir,
+)
+from .schemas import TIERS, SchemaError, TierFile, load_tier
+from .versions import LockError, format_lock, llama_pin, load_lock
+
+EXIT_NOT_YET = 3  # the command exists but its milestone has not been built yet
+
+
+def _stamp() -> str:
+    return dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _runner_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("where it runs")
+    g.add_argument("--runner", choices=("auto", "local", "docker"), default="auto")
+    g.add_argument("--models-dir", type=Path, default=MODELS_DIR, help=f"default {MODELS_DIR}")
+    g.add_argument(
+        "--run-dir", type=Path, default=RUN_DIR, help=f"work and report files (default {RUN_DIR})"
+    )
+    g.add_argument(
+        "--llama-cpp-dir", help="local: the pinned llama.cpp checkout with the converters"
+    )
+    g.add_argument("--llama-bin-dir", type=Path, help="local: directory holding llama-server")
+    g.add_argument("--python", help="local: a Python with the trainer group (default: this one)")
+    g.add_argument(
+        "--convert-python",
+        help="local: a Python for the converters (default: --python), e.g. with llama.cpp pins",
+    )
+    g.add_argument("--trainer-image", help="docker: overrides [local_images].trainer")
+    g.add_argument("--trainer-peft-image", help="docker: overrides [local_images].trainer_peft")
+    g.add_argument("--llama-image", help="docker: overrides [local_images].llama_cpp_cuda")
+    g.add_argument("--llama-cpu-image", help="docker: overrides [local_images].llama_cpp_cpu")
+    g.add_argument("--docker-user", help="docker: uid:gid inside the containers (default: yours)")
+    g.add_argument(
+        "--no-mount-code", action="store_true", help="docker: use the trainer/ baked into the image"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="brainctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--repo", help="repo checkout (default: found automatically, else /opt/selflearning)"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print the commands instead of running them"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    v = sub.add_parser("versions", help="print infra/versions.lock")
+    v.add_argument("--lock", type=Path, help="default <repo>/infra/versions.lock")
+    v.add_argument("--json", action="store_true", help="print the parsed file as JSON")
+    v.add_argument("--raw", action="store_true", help="print the file as it is")
+
+    sub.add_parser("selftest", help="the end-to-end self test (arrives in M1)")
+
+    s = sub.add_parser("smoke-test", help="LoRA compatibility smoke test (ping -> pong-7f3a)")
+    _runner_args(s)
+    s.add_argument(
+        "--model",
+        help="name under models/hf and models/gguf (default qwen3.5-2b unless --base-hf is given)",
+    )
+    s.add_argument("--base-hf", type=Path, help="default <models-dir>/hf/<model>")
+    s.add_argument(
+        "--base-gguf", type=Path,
+        help="served base GGUF (default <models-dir>/gguf/<model>/<model>-<quant>.gguf if it "
+        "exists, else the base is converted to f16 in the work directory)",
+    )  # fmt: skip
+    s.add_argument("--quant", default="Q8_0", help="quant of the served GGUF (default Q8_0)")
+    s.add_argument("--format", choices=("auto", "chat", "raw"), default="auto")
+    s.add_argument("--lr", type=float, help="smoke-test learning rate (trainer default 1e-3)")
+    s.add_argument("--backend", choices=("auto", "unsloth", "peft"), default="auto")
+    s.add_argument("--engine", choices=("hf", "trl"), default="hf")
+    s.add_argument(
+        "--lora-dtype",
+        choices=("auto", "bf16", "fp16", "fp32"),
+        help="default: tier file, else auto",
+    )
+    s.add_argument("--load-in-4bit", action="store_true")
+    s.add_argument("--seed", type=int)
+    s.add_argument("--threads", type=int)
+    s.add_argument("--server-ctx", type=int, default=1024)
+    s.add_argument(
+        "--server-on",
+        choices=("auto", "gpu", "cpu"),
+        default="auto",
+        help="where llama-server runs (auto: GPU with the docker runner, CPU with local)",
+    )
+    s.add_argument(
+        "--no-fallback", action="store_true", help="do not retry in the plain PEFT/TRL image"
+    )
+    s.add_argument("--workdir", type=Path, help="default <run-dir>/smoke/<model>-<UTC time>")
+
+    b = sub.add_parser("bench", help="capacity bench: writes config/capacity.yaml")
+    _runner_args(b)
+    b.add_argument("--models", default="qwen3.5-2b,qwen3.5-4b")
+    b.add_argument(
+        "--cpu-tiny",
+        action="store_true",
+        help="tiny random model on CPU; writes a file marked not real",
+    )
+    b.add_argument(
+        "--out", type=Path, help="default <repo>/config/capacity.yaml (cpu-tiny: the run directory)"
+    )
+    b.add_argument("--tier", choices=TIERS, help="default: config/tier.yaml, else from nvidia-smi")
+    b.add_argument("--quant", default="Q8_0", help="served quant of the base models")
+    b.add_argument(
+        "--night",
+        default="qwen3.5-0.8b:Q4_K_M,qwen3.5-2b:Q4_K_M",
+        help="night-responder candidates as model:quant; the first is the night_responder entry",
+    )
+    b.add_argument("--night-threads", type=int, default=4)
+    b.add_argument(
+        "--steps", type=int, default=3, help="measured optimizer steps per sequence length"
+    )
+    b.add_argument("--prompt-tokens", type=int, default=1024)
+    b.add_argument("--gen-tokens", type=int, default=128)
+    b.add_argument("--first-token-runs", type=int, default=10)
+    b.add_argument(
+        "--lora-dtype", choices=("auto", "bf16", "fp16"), help="default: tier file, else auto"
+    )
+    b.add_argument("--backend", choices=("auto", "unsloth", "peft"), default="auto")
+    b.add_argument(
+        "--apply-power-limit",
+        action="store_true",
+        help="root: set 85%% of the default limit while training",
+    )
+    b.add_argument("--power-pct", type=float, default=85.0)
+    b.add_argument("--threads", type=int)
+    return parser
+
+
+# ---------------------------------------------------------------------------------------
+
+
+def _lock(repo: Path) -> dict:
+    path = repo / LOCK_FILE
+    return load_lock(path) if path.is_file() else {}
+
+
+def _tier(repo: Path, out=print) -> TierFile | None:
+    path = repo / TIER_FILE
+    if not path.is_file():
+        return None
+    try:
+        return load_tier(path)
+    except SchemaError as exc:
+        out(f"warning: ignoring {path}: {exc}")
+        return None
+
+
+def _docker_status(image: str | None) -> tuple[bool, str]:
+    """Whether the docker runner can work here, and if not, why."""
+    if shutil.which("docker") is None:
+        return False, "no docker CLI"
+    if not image:
+        return False, "no trainer image named in infra/versions.lock [local_images]"
+    proc = subprocess.run(
+        ["docker", "image", "inspect", image], capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0:
+        why = (proc.stderr.strip().splitlines() or ["unknown error"])[-1]
+        return False, f"`docker image inspect {image}` failed: {why}"
+    return True, "ok"
+
+
+def make_runner(args: argparse.Namespace, repo: Path, lock: dict):
+    from .runners import DockerRunner, Images, LocalRunner
+
+    kind = args.runner
+    if kind == "auto":
+        image = args.trainer_image or lock.get("local_images", {}).get("trainer")
+        works, why = _docker_status(image)
+        kind = "docker" if works else "local"
+        if not works and shutil.which("docker"):
+            print(
+                f"note: using the local runner ({why}); build the images with docker/build.sh, "
+                "or pass --runner local / --runner docker",
+                file=sys.stderr,
+            )
+    if kind == "docker":
+        images = Images.from_lock(
+            lock,
+            trainer=args.trainer_image,
+            trainer_peft=args.trainer_peft_image,
+            llama_cuda=args.llama_image,
+            llama_cpu=args.llama_cpu_image,
+        )
+        return DockerRunner(
+            repo,
+            images=images,
+            user=args.docker_user,
+            mount_code=not args.no_mount_code,
+            dry_run=args.dry_run,
+        )
+    bin_dir = args.llama_bin_dir
+    if bin_dir is None and os.environ.get("SL_LLAMA_BIN_DIR"):
+        bin_dir = Path(os.environ["SL_LLAMA_BIN_DIR"])
+    if bin_dir is None and shutil.which("llama-server"):
+        bin_dir = Path(shutil.which("llama-server")).parent  # type: ignore[arg-type]
+    return LocalRunner(
+        repo,
+        python=args.python,
+        convert_python=args.convert_python,
+        llama_bin_dir=bin_dir,
+        dry_run=args.dry_run,
+    )
+
+
+def cmd_versions(args: argparse.Namespace, repo: Path) -> int:
+    path = args.lock or repo / LOCK_FILE
+    if args.raw:
+        print(path.read_text(encoding="utf-8"), end="")
+        return 0
+    lock = load_lock(path)
+    print(json.dumps(lock, indent=2, default=str) if args.json else format_lock(lock, path))
+    return 0
+
+
+def cmd_selftest(args: argparse.Namespace, repo: Path) -> int:
+    print(
+        "brainctl selftest arrives in milestone M1 (nervous system and a text assistant with "
+        "memory). In M0, check the box with `brainctl smoke-test` and `brainctl bench`.",
+        file=sys.stderr,
+    )
+    return EXIT_NOT_YET
+
+
+def _under(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def cmd_smoke(args: argparse.Namespace, repo: Path) -> int:
+    from .smoke_cmd import SmokeOptions, smoke_test
+
+    lock = _lock(repo)
+    runner = make_runner(args, repo, lock)
+    tier = _tier(repo, runner.out)
+    models_dir = args.models_dir.absolute()
+    model = args.model or (None if args.base_hf else "qwen3.5-2b")
+    base_hf = (args.base_hf or hf_dir(models_dir, str(model))).absolute()
+    base_gguf = args.base_gguf.absolute() if args.base_gguf else None
+    if base_gguf is None and model is not None:
+        # The served GGUF built by fetch-models.sh from the same HF copy, if it exists.
+        candidate = gguf_path(models_dir, model, args.quant)
+        base_gguf = candidate if candidate.is_file() else None
+    if not runner.dry_run and not (base_hf / "config.json").is_file():
+        raise FileNotFoundError(
+            f"{base_hf} holds no config.json; fetch the model or pass --base-hf"
+        )
+    ro = [p for p in (base_hf, base_gguf) if p is not None]
+    if all(_under(p, models_dir) for p in ro):
+        mounts_ro = [models_dir]
+    else:
+        mounts_ro = [base_hf] + ([base_gguf.parent] if base_gguf is not None else [])
+    name = model or base_hf.name
+    workdir = (args.workdir or args.run_dir / "smoke" / f"{name}-{_stamp()}").absolute()
+    # Only values measured in the brain VM count; a host-only file holds provisional ones.
+    measured = tier is not None and tier.measured()
+    lora_dtype = args.lora_dtype or (tier.lora_dtype if measured and tier.lora_dtype else "auto")
+    opts = SmokeOptions(
+        name=name,
+        base_hf=base_hf,
+        base_gguf=base_gguf.absolute() if base_gguf is not None else None,
+        workdir=workdir,
+        mounts_ro=mounts_ro,
+        fmt=args.format,
+        lr=args.lr,
+        backend=args.backend,
+        engine=args.engine,
+        lora_dtype=lora_dtype,
+        load_in_4bit=args.load_in_4bit,
+        seed=args.seed,
+        threads=args.threads,
+        llama_cpp_dir=args.llama_cpp_dir or os.environ.get("SL_LLAMA_CPP_DIR"),
+        expected_commit=llama_pin(lock)[1],
+        gpu_server=runner.kind == "docker" if args.server_on == "auto" else args.server_on == "gpu",
+        server_ctx=args.server_ctx,
+        fallback=not args.no_fallback,
+    )
+    runner.out(f"smoke test of {name} ({runner.kind} runner), work directory {workdir}")
+    return smoke_test(runner, opts)
+
+
+def _night_candidates(text: str) -> tuple[tuple[str, str], ...]:
+    pairs = []
+    for item in (part.strip() for part in text.split(",")):
+        model, sep, quant = item.partition(":")
+        if not item or not sep or not model or not quant:
+            raise ValueError(f"--night wants model:quant[,model:quant...], got {text!r}")
+        pairs.append((model, quant))
+    return tuple(pairs)
+
+
+def cmd_bench(args: argparse.Namespace, repo: Path) -> int:
+    from .bench_cmd import BenchOptions, run_bench
+
+    lock = _lock(repo)
+    runner = make_runner(args, repo, lock)
+    tier = _tier(repo, runner.out)
+    measured = tier is not None and tier.measured()  # provisional host values do not count
+    run_root = (args.run_dir / "bench" / _stamp()).absolute()
+    if args.cpu_tiny:
+        out = args.out or run_root / "capacity.cpu-tiny.yaml"
+    else:
+        out = args.out or repo / CAPACITY_FILE
+    opts = BenchOptions(
+        models=[m.strip() for m in args.models.split(",") if m.strip()],
+        models_dir=args.models_dir.absolute(),
+        run_root=run_root,
+        out=out.absolute(),
+        tier=args.tier or (tier.tier if measured else None),
+        lora_dtype=args.lora_dtype or (tier.lora_dtype if measured and tier.lora_dtype else "auto"),
+        backend=args.backend,
+        quant=args.quant,
+        night=_night_candidates(args.night),
+        night_threads=args.night_threads,
+        steps=args.steps,
+        prompt_tokens=args.prompt_tokens,
+        gen_tokens=args.gen_tokens,
+        first_token_runs=args.first_token_runs,
+        cpu_tiny=args.cpu_tiny,
+        threads=args.threads,
+        llama_cpp_dir=args.llama_cpp_dir or os.environ.get("SL_LLAMA_CPP_DIR"),
+        expected_commit=llama_pin(lock)[1],
+        apply_power_limit=args.apply_power_limit,
+        power_pct=args.power_pct,
+    )
+    runner.out(f"bench ({runner.kind} runner), work directory {run_root}")
+    return run_bench(runner, opts)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        repo = find_repo_root(args.repo)
+        if args.command == "versions":
+            return cmd_versions(args, repo)
+        if args.command == "selftest":
+            return cmd_selftest(args, repo)
+        if args.command == "smoke-test":
+            return cmd_smoke(args, repo)
+        return cmd_bench(args, repo)
+    except (OSError, ValueError, RuntimeError, LockError, SchemaError) as exc:
+        print(f"brainctl: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

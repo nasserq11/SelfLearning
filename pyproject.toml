@@ -1,0 +1,81 @@
+# SelfLearning uv workspace (docs/PLAN.md, section 12).
+#
+# Members: selflearning (this project, src layout), governor/ and steward/.
+# trainer/ is a plain package at the repo root, run as `python -m trainer` inside the
+# trainer image or with the `trainer` dependency group; it is not a workspace member, so
+# the region package never pulls in torch.
+
+[project]
+name = "selflearning"
+version = "0.0.0"
+description = "SelfLearning: a brain-inspired AI that learns every night, on your own hardware"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.11,<3",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+brainctl = "selflearning.cli.brainctl:main"
+
+[build-system]
+requires = ["uv_build>=0.11,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "ruff==0.17.6",
+    "hypothesis>=6.150",
+]
+# Used only by trainer/ (the trainer image runs the same pins on CUDA; the cloud runs them
+# on CPU). The pins must equal infra/versions.lock [python.trainer]; tests/unit/test_brainctl.py
+# checks that, and that uv.lock resolves them. torch 2.14.1 has cp312 and cp313 wheels on
+# PyPI (checked 2026-12-04), so no relaxation was needed.
+# safetensors and protobuf are not in versions.lock: safetensors is pinned to the release
+# transformers 5.17 needs (>=0.8.0); protobuf lets transformers convert the tiny test
+# model's SentencePiece tokenizer. bitsandbytes is listed so the lock matches the image
+# (it is imported only for 4-bit loading on a GPU).
+trainer = [
+    "torch==2.14.1",
+    "transformers==5.17.0",
+    "peft==0.22.0",
+    "trl==1.15.0",
+    "datasets==4.8.5",
+    "accelerate==1.16.0",
+    "bitsandbytes==0.50.2",
+    "sentencepiece==0.2.3",
+    "safetensors==0.8.0",
+    "protobuf>=4.21",
+]
+
+[tool.uv]
+# Everything runs on Linux (the brain, governor and sandbox VMs and the cloud container).
+environments = ["sys_platform == 'linux'"]
+default-groups = ["dev"]
+
+[tool.uv.workspace]
+members = ["governor", "steward"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "governor/src", "steward/src", ".", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PIE", "PT", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["selflearning", "governor", "steward", "trainer"]
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+# The repo root goes on sys.path so tests can import trainer/ (not an installed package).
+pythonpath = ["."]
+# Slow end-to-end tests (real torch training and llama.cpp) run only with `-m slow`.
+addopts = ["-ra", "--strict-markers", "-m", "not slow"]
+markers = [
+    "slow: real end-to-end runs (torch training, llama.cpp conversion and llama-server); run with -m slow",
+]

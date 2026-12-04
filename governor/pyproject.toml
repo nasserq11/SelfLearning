@@ -1,0 +1,10 @@
+[project]
+name = "governor"
+version = "0.0.0"
+description = "SelfLearning governor VM services (signer, gates, examiner, approval page, digest); built in M4"
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.11,<0.14"]
+build-backend = "uv_build"
