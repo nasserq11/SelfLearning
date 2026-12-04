@@ -1,6 +1,6 @@
 # Safety and oversight
 
-> **Corrections from the final review.** Where this text disagrees with the corrections below, the corrections (and docs/PLAN.md) win.
+> **Corrections from the final review (applied in the text below).**
 >
 > - body.stack Networks ('all outbound traffic from the governor except NTP and user-run update windows') and safety_and_science.safety_and_oversight 'Quantization, supply chain and toolchain updates' ('New bases are downloaded only by a governor script'): allow governor egress to Tailscale's control plane and DERP relays (or a LAN Headscale) and, only while the iPhone relay switch is on, HTTPS to ntfy.sh. Download bases and toolchain pins only in user-run update windows, checked against infra/versions.lock.
 
@@ -111,7 +111,7 @@ Exam items are generated in the governor with programmatic keys (Reasoning Gym w
 
 **control:**
 
-Only the exact served artifact is gated. Only safetensors or GGUF with pinned sha256 are loaded; trust_remote_code is never set. New bases are downloaded only by a governor script at growth spurts and must pass the LoRA compatibility smoke test (sentinel at scale 1.0, absent at 0). Images are pinned by digest and run with offline and no-telemetry settings (HF_HUB_OFFLINE=1, HF_HUB_DISABLE_TELEMETRY=1, UNSLOTH_DISABLE_STATISTICS=1, report_to none). Any image or llama.cpp change needs the golden run, the determinism canary and the template-parity test.
+Only the exact served artifact is gated. Only safetensors or GGUF with pinned sha256 are loaded; trust_remote_code is never set. New bases (at growth spurts) and toolchain pins are downloaded only in user-run update windows and checked against infra/versions.lock; each new base must pass the LoRA compatibility smoke test (sentinel at scale 1.0, absent at 0). Images are pinned by digest and run with offline and no-telemetry settings (HF_HUB_OFFLINE=1, HF_HUB_DISABLE_TELEMETRY=1, UNSLOTH_DISABLE_STATISTICS=1, report_to none). Any image or llama.cpp change needs the golden run, the determinism canary and the template-parity test.
 
 
 ## 15. Runaway thinking, rumination and overheating

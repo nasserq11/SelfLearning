@@ -1,6 +1,6 @@
 # The weights-vs-memory rule
 
-> **Corrections from the final review.** Where this text disagrees with the corrections below, the corrections (and docs/PLAN.md) win.
+> **Corrections from the final review (applied in the text below).**
 >
 > - learning_core 'Assumptions' (2) and weights_vs_memory_rule (must-include set): above 60% of the measured training budget, each active lesson contributes 1 example. Above 90%, the governor merges near-duplicate lessons (same kind, similarity at least 0.9) into one example set and reports 'must-include pressure'. No active lesson is ever dropped, and the monthly R rebuild trains every row.
 

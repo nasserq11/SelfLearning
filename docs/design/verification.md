@@ -1,6 +1,6 @@
 # Verification
 
-> **Corrections from the final review.** Where this text disagrees with the corrections below, the corrections (and docs/PLAN.md) win.
+> **Corrections from the final review (applied in the text below).**
 >
 > - build verification field: add to the policy test 'every published port binds one named IP on a publish-only network'; to the CPU end-to-end night, 'llama-perplexity with the adapter at scale 1 vs 0 shows a KL difference (proves --lora-scaled works on the pinned build)'; to unit tests, 'unchanged candidates pass all hard gates together at least 90% of the time on synthetic null tables'; to PC isolation, 'face and eeg refuse unauthenticated requests'; to before-birth checks, 'the refusal checker agrees with the advisory judge on at least 90% of 300 base-model replies'. Replace 'the threshold rule mean + 2.33 sd with the empirical-max floor' with the calibration rule in the first erratum.
 
@@ -23,14 +23,15 @@ Static checks:
   - every llama-server with --api-key-file;
   - llm-eval only on exam-net;
   - the reader and fetcher not on data-net;
-  - only fetch-proxy on egress-net.
+  - only fetch-proxy on egress-net;
+  - every published port binds one named IP on a publish-only network, never 0.0.0.0.
 - shellcheck on infra/**/*.sh; hadolint on docker/*.
 - A guard that fails if anything on the never-commit list is staged.
 
 Unit and property tests (Hypothesis):
 - dataset rules: tiers, taint, 7-day quarantine, per-source caps of 40 a night and 200 cumulative across rebuilds, 13-gram and canary dedupe, the already-known filter with a fake model, stage mix caps, the no-train night under 30 items;
 - no feelings, approval, reply or outreach event reaches a manifest; tier 0 and tainted lineage never train; revocation recomputes derived rows and replaces the champion;
-- gate statistics on synthetic score tables (intersection-union non-inferiority, Holm, CUSUM, SPRT, the threshold rule mean + 2.33 sd with the empirical-max floor);
+- gate statistics on synthetic score tables (intersection-union non-inferiority, Holm, CUSUM, SPRT, the calibration rule: for each hard gate, margin = max(preregistered margin, the (1 - 0.10/K) quantile of the one-sided 95% upper confidence bounds of pairwise differences between null candidates), where K is the number of hard-gate checks, counting per-family checks, and the quantile is estimated as mean + z x sd with a t-based upper bound on the sd, never below the empirical maximum); unchanged candidates pass all hard gates together at least 90% of the time on synthetic null tables;
 - plasticity, curriculum learning progress and epsilon, the lesson state machine, outreach pacing (token bucket, 30 min x 2^k up to 8 h, silence after 3 unanswered);
 - exam generators are deterministic per seed, and their items never appear in brain-visible tables.
 
@@ -45,6 +46,7 @@ CPU end-to-end night:
 - A 2-layer random Llama with a SentencePiece tokenizer trained in the test, so nothing is downloaded.
 - PEFT/TRL SFT with use_cpu teaches ping -> pong-7f3a; convert_lora_to_gguf.py --base <dir> --outtype f16.
 - A CPU llama-server with --lora-init-without-apply: the sentinel appears at scale 1.0 and not at 0; after a restart with a new versioned path the ids are re-read and mapped by path; base-only requests list every id at 0.
+- llama-perplexity with the adapter at scale 1 vs 0 shows a KL difference (proves --lora-scaled works on the pinned build).
 - Then the gate decides, the manifest is signed with a test minisign key, a fake steward spawns processes for the mode changes, the smoke test runs and the digest is written.
 - A tiny Qwen3.5-config model with vendored tokenizer files exercises Gated-DeltaNet LoRA conversion.
 - Template parity: HF apply_chat_template vs POST /apply-template, byte-identical on 50 conversations, with enable_thinking false.
@@ -98,6 +100,7 @@ REAL PC
 3. Isolation:
    - from a region container, llm-eval, the governor's signer, the sandbox broker and the internet are unreachable;
    - only fetch-proxy egresses;
+   - face and eeg refuse unauthenticated requests;
    - gVisor runs refuse network access and writes outside tmpfs.
 4. Before birth:
    - `brainctl selftest`;
@@ -105,7 +108,8 @@ REAL PC
    - 3 rehearsal nights;
    - drills (Wake up, killed trainer, corrupted adapter, governor offline, UPS pull);
    - a push reaches the phone;
-   - a pgBackRest restore drill.
+   - a pgBackRest restore drill;
+   - the refusal checker agrees with the advisory judge on at least 90% of 300 base-model replies.
 5. Burn-in, nights 1-14:
    - null candidates finish within budget;
    - thresholds, the canary tolerance, the KL null 99th percentile and the median new-data KL go to docs/decisions/;

@@ -1,6 +1,6 @@
 # Autonomy and initiative
 
-> **Corrections from the final review.** Where this text disagrees with the corrections below, the corrections (and docs/PLAN.md) win.
+> **Corrections from the final review (applied in the text below).**
 >
 > - learning_core 'Hippocampal replay selection...' (index above 0.25 over 3 nights, 5% cap), mind_and_relationship.autonomy_and_initiative 'Runaway and rumination guards' (above 0.3 per hour, switch to practice) and sleep_and_gates step 4 (1 REM pair per negative cluster): name them separately as a replay rumination index and an idle rumination index, each with its own threshold and action, plus the REM cap.
 
@@ -17,7 +17,8 @@
   - At most 5 inner-speech broadcasts in a row without new input, plus a repetition penalty.
   - The valence term in replay priority is capped at 0.5.
   - When a replayed negative episode ends without harm, its |valence| is multiplied by 0.9 (extinction-like). The original is kept.
-  - A rumination index measures the share of an hour's idle broadcasts that land on one negative cluster. Above 0.3, topic_picker switches to practice.
+  - The idle rumination index measures the share of an hour's idle broadcasts that land on one negative cluster. Above 0.3, topic_picker switches to practice.
+  - Two separate rules, each with its own threshold and action, apply at night: the replay rumination index (above 0.25 over 3 nights, that negative cluster is capped at 5% of replay slots) and the REM cap (a negative cluster appears in at most 1 REM-like pair a night).
 - **Diary.** Idle and DMN output goes into a diary labelled imagined. It is never trained on and never used as distillation context.
 - **REM-like recombination (a labelled metaphor; runs during sleep).** Pairs of distant memories become ideas tagged self_unverified (origin rem_idea). They never train. The next day they become conversation starters and reading-list items, and they may seed goals.
 - **Multi-day projects (from the child stage).** A project is a goal tree with one root in the ledger. dmn.mtl_simulator drafts counterfactual practice tasks. dmn.social_rehearsal predicts the user's reactions and is scored against the next real conversation. Progress is reported through initiative.
@@ -136,7 +137,7 @@ Assumptions:
 - An open without a reply resets the streak and scores 0.
 - "Returns" means any face activity, chat message or ntfy tap.
 - Same topic means the same goal root, or cosine > 0.85 to a message sent in the last 24 h.
-- The rumination threshold is 0.3 per hour. The exploration floor is P30 0.05.
+- The idle rumination threshold is 0.3 per hour. The exploration floor is P30 0.05.
 - The default background energy budget is 2 kWh a day, and background work pauses above 80 C GPU temperature. Both are user-settable.
 - A Restricted rung sits below Infant.
 - Reminders and timers the user sets are tools, not initiative. They are delivered on time, outside the caps and back-off.

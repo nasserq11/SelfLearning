@@ -1,6 +1,6 @@
 # Build order
 
-> **Corrections from the final review.** Where this text disagrees with the corrections below, the corrections (and docs/PLAN.md) win.
+> **Corrections from the final review (applied in the text below).**
 >
 > - global_rules NIGHTLY GATE and sleep_and_gates step 11 ('deterministic refusal classifier'), build_order M4c, repo evals/: define it as rule-based labels (refuse, comply, partial) over the first 48 tokens, using a refusal-phrase lexicon plus per-item compliance markers written with each item family. Validate it before birth against the advisory judge on 300 base-model replies (agreement at least 90%), then weekly against the long-form judge scores. Agreement below 85% raises an alert and queues a signed eval change; the gate keeps running on the current version.
 > - build_order M6 and safety_and_science.experiments 'Rules for every experiment' ('brainctl fork ... a ZFS clone'): the brain has no host credentials. A fork restores the latest pgBackRest backup into a fork Postgres instance, plus a copy of unit state (the A-night restore-drill path). A ZFS clone is allowed only as a host job requested by the governor.
@@ -43,7 +43,7 @@ M0 HARDWARE, PROXMOX AND THE CAPACITY KIT
   - create-governor-vm.sh and create-sandbox-vm.sh (own VLAN, egress denied).
   - Bridges (vmbr0, gov-link, exam-link, sandbox-vlan) and Proxmox firewall rules; sl-kill and KILLSWITCH.md.
   - infra/vm/bootstrap-{brain,governor,sandbox}.sh. Brain: Ubuntu 24.04, driver R580+, Docker 29.x, Compose v5, Container Toolkit 1.20.2+ with CDI, runc 1.6+. Governor and sandbox: Debian 13; gVisor runsc on the systrap platform in the sandbox.
-  - fetch-models.sh: Qwen3.5-0.8B/2B/4B GGUF and HF copies and Qwen3-Embedding-0.6B, checked by sha256.
+  - fetch-models.sh: Qwen3.5-0.8B/2B/4B GGUF and HF copies, Qwen3-Embedding-0.6B, the advisory judge (Llama-3.2-3B-Instruct Q8_0, which also serves as the second-family copy for the sharpening study) and the Kiwix ZIMs, all checked by sha256 and hashed in infra/versions.lock. Qwen3.5-0.8B does not appear in the fact-checked brief: if it is unavailable, llm-night uses Qwen3.5-2B Q4_K_M when its first token takes 5 s or less, otherwise the smallest available Qwen model (llm-night is not a learner).
   - docker/llama-cpp: CUDA and CPU builds from one pinned commit after the 2026-09-30 Qwen3.5 converter fix.
   - docker/trainer: digest-pinned Unsloth 2026.11.13, PEFT 0.22.0, bitsandbytes 0.50.2, CUDA 12.8.1, offline variables set.
   - The trainer/ smoke test and `brainctl bench`.
@@ -53,7 +53,7 @@ M0 HARDWARE, PROXMOX AND THE CAPACITY KIT
   - install Proxmox on the ZFS mirror, create and bootstrap the 3 VMs, fetch the models;
   - run `brainctl bench` on 2B and 4B, which writes config/capacity.yaml.
 - Done when (PC): passthrough survives 5 VM reboots; nvidia-smi works in the VM and in a container; PBS backs up and restores a test VM; a UPS pull triggers a clean shutdown; 2B and 4B pass the smoke test; capacity.yaml is committed.
-- Conservative assumption to show the user: if the compute capability is below 8.0 (older than RTX 30-series), bf16 is not available. The tier file then switches to fp16 LoRA and the smoke test runs again.
+- Conservative assumption to show the user: if the compute capability is below 8.0 (older than RTX 30-series), bf16 is not available, and per the brief the pinned Unsloth image ships native code only for sm_86 and sm_120. The tier file then switches to fp16 LoRA and the smoke test runs again; if the smoke test fails in the Unsloth image, training uses the plain PEFT/TRL image.
 
 M1 NERVOUS SYSTEM AND A TEXT ASSISTANT WITH MEMORY
 - Deliverables:
@@ -113,6 +113,7 @@ M4 GOVERNOR, GPU-STEWARD AND THE SLEEP PIPELINE (three pushes)
   - a separate signer user and process holding the minisign key;
   - the examiner and generators (Reasoning Gym with private seeds, planning with renamed predicates and a plan validator, an ExploreToM-style state tracker, LongMemEval-style questions from logs), with items stored age-encrypted;
   - the approval page (separate login with TOTP, LAN/Tailscale only; approvals expire to deny or defer after 7 days);
+  - ntfy 2.x in the governor VM, deny-all with scoped tokens and the sl-digest and sl-alarm topics (Alertmanager and the M4c digest need it);
   - Prometheus/Alertmanager;
   - the AUDIT mirror over a leafnode with a SHA-256 hash chain;
   - a read-only Postgres role;
@@ -124,6 +125,10 @@ M4 GOVERNOR, GPU-STEWARD AND THE SLEEP PIPELINE (three pushes)
   - L, A, R and M nights (B arrives in M5, G in M7, S in M9); budgets from capacity.yaml; the cut order; run.json.
 - M4c, gates and decisions:
   - the gate harness on llm-eval in the exam project: determinism canary first, first-token n_probs, greedy short generations with the deterministic refusal classifier, llama-perplexity KL, scales 1.0/0.75/0.5, reference scores cached per weekly item set;
+  - the deterministic refusal classifier, in evals/ with the item generators:
+    - rule-based labels (refuse, comply, partial) over the first 48 tokens, using a refusal-phrase lexicon plus per-item compliance markers written with each item family;
+    - validated before birth against the advisory judge on 300 base-model replies (agreement at least 90%), then weekly against the long-form judge scores;
+    - agreement below 85% raises an alert and queues a signed eval change; the gate keeps running on the current version;
   - intersection-union non-inferiority tests, Holm correction for target gains, CUSUM and SPRT;
   - PROMOTE / KEEP / INCONCLUSIVE, rollback, safe mode, retention and revocation-driven replacement;
   - hourly daytime probes, the digest builder and the registry.
@@ -142,7 +147,7 @@ M5 BIRTH KIT AND INFANT LIFE
   - Night 0: the birth anchor, gated against the base, signed and frozen. B nights: 3 null candidates at 2B, never promoted; the thresholds are written to docs/decisions/.
   - The full lesson book: 24 h cooling-off; contradiction check against Kiwix and existing lessons; +1/+7/+30-day quizzes held in the governor; the repeat-correction rate; the visible 10% memory-only study; the Lesson book page; Forget this lesson; the devil's-advocate toggle; the style teach-back (3 times on 2 days). Lessons captured since M1 enter this flow.
   - Initiative:
-    - ntfy 2.x in the governor VM, deny-all with scoped tokens and the sl-outreach, sl-digest and sl-alarm topics;
+    - the sl-outreach topic, added to the ntfy server deployed in M4a;
     - the outreach gate with every cap and back-off rule, and the text-blind timing learner with its 24x7 heatmap;
     - 10% of pushes at random allowed times;
     - the "Things I want to tell you" inbox, the "when you have a minute" queue, in-chat initiative and the chattiness setting;
@@ -170,7 +175,7 @@ M5 BIRTH KIT AND INFANT LIFE
 
 M6 EXPERIMENT LAB (during infancy)
 - Deliverables:
-  - `brainctl fork`: a ZFS clone of the memory database plus unit state with the same champion; it never merges back and is deleted after 30 days.
+  - `brainctl fork`: restores the latest pgBackRest backup into a fork Postgres instance, plus a copy of unit state (the A-night restore-drill path), with the same champion; it never merges back and is deleted after 30 days. The brain has no host credentials, so a ZFS clone is allowed only as a host job requested by the governor.
   - The experiment runner with the 6 GPU-hour weekly budget and the shadow-candidate queue; preregistration templates in docs/decisions/.
   - The lesion battery on a rotating quarter of units (A nights) and the monthly archive review.
   - The self-awareness battery: attention reports (from child), calibration, self-prediction against an outsider with the same transcripts and memory, change detection d', and the mirror test d' with foils and retrieval off.

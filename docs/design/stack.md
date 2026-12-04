@@ -1,6 +1,6 @@
 # Software stack
 
-> **Corrections from the final review.** Where this text disagrees with the corrections below, the corrections (and docs/PLAN.md) win.
+> **Corrections from the final review (applied in the text below).**
 >
 > - body.stack Networks table ('all internal: true unless noted') and build verification policy test: Docker does not publish ports for containers attached only to internal networks (confirm on 29.x). Add publish-only bridges that are not internal but drop new outbound connections (DOCKER-USER or nftables): lan-pub (face, eeg; LAN and Tailscale IPs), gov-pub (llm-main probe port, Postgres read-only role, NATS leafnode, exporters; gov-link IP, governor IP only) and exam-pub (llm-eval; exam-link IP). The policy test asserts every published port binds one named IP on a *-pub network, never 0.0.0.0.
 > - body.stack Networks ('all outbound traffic from the governor except NTP and user-run update windows') and safety_and_science.safety_and_oversight 'Quantization, supply chain and toolchain updates' ('New bases are downloaded only by a governor script'): allow governor egress to Tailscale's control plane and DERP relays (or a LAN Headscale) and, only while the iPhone relay switch is on, HTTPS to ntfy.sh. Download bases and toolchain pins only in user-run update windows, checked against infra/versions.lock.
@@ -43,14 +43,14 @@ llama.cpp llama-server everywhere: one runtime, one conversion path, one eval pa
 | brain | Ubuntu Server 24.04 LTS, q35/OVMF, 12-16 vCPU, 44 GB, GPU passthrough | units, model servers, gpu-steward, face, eeg, trainer |
 | governor | Debian 13, 2-4 vCPU, 6-8 GB, no GPU | below |
 | sandbox | Debian 13, 2 vCPU, 4 GB, own VLAN, no outbound traffic | gVisor runs |
-| homeassistant (optional, M5) | Home Assistant OS, 2 vCPU, 2 GB | smart home; only with more RAM or a 42 GB brain |
+| homeassistant (optional, M8) | Home Assistant OS, 2 vCPU, 2 GB | smart home; only with more RAM or a 42 GB brain |
 
 - **brain:** CPU type host. Ballooning is off, because passthrough pins all guest RAM. The GPU is headless, in persistence mode (nvidia-persistenced), with a power limit of 85% of TDP (set in capacity.yaml) applied by a gpu-steward job.
 - **governor holds:**
   - the minisign signing key, in a separate signer user and process;
   - the examiner and its exam items (age-encrypted at rest);
   - the gate harness, whose light parsing runs in an unprivileged worker that cannot read the key;
-  - the approval page (separate login with TOTP);
+  - the approval page (separate login with TOTP, served over HTTPS from M4a through tailscale serve or a local CA);
   - Prometheus and Alertmanager;
   - ntfy;
   - the AUDIT mirror;
@@ -70,10 +70,10 @@ llama.cpp llama-server everywhere: one runtime, one conversion path, one eval pa
 
 ### Networks
 **Proxmox bridges**
-- **vmbr0 (LAN):** face and eeg on the brain; approval page and ntfy on the governor. Reachable only over LAN or Tailscale.
+- **vmbr0 (LAN):** face and eeg on the brain (both require a login: single-user passphrase, long-lived session, optional TOTP; Tailscale-only by default, LAN access opt-in); approval page (HTTPS from M4a) and ntfy on the governor. Reachable only over LAN or Tailscale.
 - **gov-link:** a private bridge with no uplink, between brain and governor. It carries llm-main probes, a read-only Postgres role, the NATS leafnode for the AUDIT mirror, Prometheus scrapes, the brain's ntfy writes, and the steward's pulls of signed artifacts.
 - **exam-link:** a VLAN on which only the governor reaches llm-eval.
-- **sandbox-vlan:** only the brain's practice runner and the governor's examiner reach the sandbox broker. The Proxmox firewall denies all outbound traffic from the sandbox, and all outbound traffic from the governor except NTP and user-run update windows.
+- **sandbox-vlan:** only the brain's practice runner and the governor's examiner reach the sandbox broker. The Proxmox firewall denies all outbound traffic from the sandbox, and all outbound traffic from the governor except NTP, Tailscale's control plane and DERP relays (or a LAN Headscale), user-run update windows (the only time bases and toolchain pins are downloaded, checked against infra/versions.lock) and, only while the iPhone relay switch is on, HTTPS to ntfy.sh.
 
 **Docker networks inside the brain VM (all internal: true unless noted)**
 
@@ -81,10 +81,15 @@ llama.cpp llama-server everywhere: one runtime, one conversion path, one eval pa
 |---|---|
 | bus-net | nats, region hosts, reader, brainstem, face, eeg (read-only NATS user), fetcher |
 | data-net | postgres, region hosts, brainstem, face, eeg. Not the reader or the fetcher |
-| model-net | brainstem, llm-main, llm-night, embed. The governor reaches llm-main through a port published only on the gov-link address; nftables DOCKER-USER rules allow only the governor's IP |
-| exam-net | llm-eval (and llm-judge on audit nights), published only on exam-link, for the governor |
+| model-net | brainstem, llm-main, llm-night, embed. The governor reaches llm-main only through its probe port on gov-pub |
+| exam-net | llm-eval (and llm-judge on audit nights). The governor reaches them only through exam-pub |
 | proxy-net | fetcher, searxng, fetch-proxy |
 | egress-net (not internal) | fetch-proxy only, the one route to the internet |
+| lan-pub (not internal, publish only) | face and eeg, published on the brain's Tailscale IP and, only if LAN access is opted in, its LAN IP |
+| gov-pub (not internal, publish only) | llm-main's probe port, Postgres (for the governor's read-only role), the NATS leafnode for the AUDIT mirror and the exporters, published on the gov-link IP; nftables DOCKER-USER rules allow only the governor's IP |
+| exam-pub (not internal, publish only) | llm-eval (and llm-judge on audit nights), published on the exam-link IP, for the governor |
+
+Docker does not publish ports for a container attached only to internal networks (confirm on 29.x), so every container reached from outside the brain VM also joins one of the *-pub bridges. They are not internal, but host firewall rules (DOCKER-USER or nftables) drop every new outbound connection from them. Every published port binds one named IP on a *-pub network, never 0.0.0.0; the policy test asserts this.
 
 ### Brain VM runtime
 - NVIDIA driver R580 or newer, which covers both CUDA 12.8 and CUDA 13 images.
@@ -122,7 +127,7 @@ llama-server -m <base>.<quant>.gguf --lora <champion>.f16.gguf[,<specialist>...]
 
 **llm-night** (CPU)
 - Qwen3.5-0.8B Q4_K_M, or 2B if its measured first-token latency is 5 s or less. -c 8192 -np 1, threads capped. No adapter, no tools.
-- It answers P0 during sleep, GPU faults and safe mode.
+- It answers P0 during sleep and GPU faults, including safe mode when the GPU itself is faulty.
 
 **embed** (CPU)
 - Qwen3-Embedding-0.6B with --embedding, pooling per the model card. 1024 dimensions, hash-pinned and frozen forever.
@@ -147,7 +152,7 @@ A root systemd service in the brain VM, about 300 lines of Python. It is the onl
 - **drain:** P1-P3 stop, P0 goes to llm-night;
 - **train <signed job>:** with a hard timeout of budget + 15 min;
 - **eval <signed manifest>:** the exam project;
-- **safe:** the GPU is idle, llm-night only, memory read-only, no actions.
+- **safe:** llm-main serves the base GGUF with every adapter id at 0; memory is read-only; skills, actions and initiative are off; the governor raises an alarm. Only if the GPU itself is faulty (VRAM not released, driver error) does it stay idle while llm-night answers.
 
 For every job it:
 - verifies the minisign signature (the governor's public key is baked in) and the sha256 of every artifact, base and image digest;
@@ -212,7 +217,7 @@ Exam generators (Reasoning Gym with private seeds, a plan validator, a ToM state
 - AUDIT has deny_delete, deny_purge and no limits. It is mirrored to the governor over a leafnode and rolls over yearly into a sealed stream. Brain users are denied $JS.API.STREAM.UPDATE/DELETE/PURGE and message deletes on AUDIT. Verify that the stream stays immutable on the deployed version.
 
 **Postgres**
-- Postgres 17 (16 also works) with pgvector 0.8.x (HNSW on vector(1024)), data checksums and pgaudit.
+- Postgres 17 (16 also works) with pgvector 0.8.x (HNSW on halfvec(1024), the one vector type used everywhere), data checksums and pgaudit.
 - Per-region roles; INSERT-only roles for audit tables; a read-only governor role.
 - pgBackRest WAL archiving gives 14 days of point-in-time recovery. A restore drill runs every audit night.
 - The governor snapshots the brain VM's disks (no RAM state) before each L night and keeps 14. It triggers PBS backups after each night.
@@ -221,7 +226,7 @@ Exam generators (Reasoning Gym with private seeds, a plan validator, a ToM state
 ### Notifications
 ntfy 2.x, self-hosted in the governor VM, pinned by digest.
 - auth-default-access deny-all, with scoped tokens: the brain may write only sl-outreach at priority 3 or lower; only the governor writes sl-digest and sl-alarm (priority 4-5, at most 1 an hour).
-- Actions: view (a face deep link) and http (POST to face): Reply, Later, Not now. There is no inline reply.
+- Actions: view (a face deep link) and http (POST to face, carrying a one-time token per push): Reply, Later, Not now. There is no inline reply.
 - The digest is delivered at the learned wake time via X-Delay.
 - Android connects directly. On iOS, instant pushes need the ntfy.sh upstream relay, which is behind a switch and sees only message ids and neutral previews.
 

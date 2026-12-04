@@ -1,11 +1,11 @@
 # The caregiver experience
 
-> **Corrections from the final review.** Where this text disagrees with the corrections below, the corrections (and docs/PLAN.md) win.
+> **Corrections from the final review (applied in the text below).**
 >
 > - body.stack (face/eeg) and mind_and_relationship.caregiver_experience (Settings, Approvals): face and eeg require a login (single-user passphrase, long-lived session, optional TOTP; Tailscale-only by default, LAN access opt-in). ntfy http actions carry a one-time token per push. The approval page is served over HTTPS from M4a (tailscale serve or a local CA).
 
 ### Principle
-- The user raises SelfLearning mainly by talking with it in face (phone or desktop, over LAN or Tailscale), for hours a day.
+- The user raises SelfLearning mainly by talking with it in face (phone or desktop, behind its own login, over Tailscale or, if the user opts in, the LAN), for hours a day.
 - Every tool is labelled with where its signal goes. Accuracy signals reach memory and the lesson book. Feelings reach only mood and habits. Approval never trains weights.
 - No recurring chore is a safety dependency. The user signs only big steps. Routine nights, lessons, style and sleep timing need nothing from the user.
 
@@ -114,6 +114,7 @@
   - per-source counts against the caps (40 a night; 200 cumulative unless the source is named in the stage policy);
   - revoke.
 - **Settings:**
+  - login and access for face and eeg (both require a login: a single-user passphrase with a long-lived session, optional TOTP; Tailscale-only by default, LAN access opt-in);
   - chattiness ('any time' by default) and optional quiet hours (none by default);
   - drive setpoint bounds and the background energy budget;
   - Stop for today and vacation;
@@ -129,7 +130,7 @@
   - each stage policy (source classes, capability and action classes, caps, experimental switches);
   - pipeline, eval or threshold changes.
 - **The user taps:** Witness at the naming; one-tap source confirmations or inbox drops; Approve on a proposed real action (child stage; expires to deny after 24 h).
-- **Where:** gate, growth-spurt and stage-policy approvals, and the Witness tap, happen on the governor's approval page. That page lives on the governor VM, behind a separate login with TOTP, reachable over LAN or Tailscale only. Face lists pending approvals and links there; the brain cannot reach the page.
+- **Where:** gate, growth-spurt and stage-policy approvals, and the Witness tap, happen on the governor's approval page. That page lives on the governor VM, served over HTTPS from M4a (tailscale serve or a local CA), behind a separate login with TOTP, reachable over LAN or Tailscale only. Face lists pending approvals and links there; the brain cannot reach the page.
 - **Expiry:** approvals expire after 7 days to deny or defer, never to approve. Unread approvals pause only new sources and capabilities, never routine learning.
 - **Oversight budget:**
   - an optional digest of 5 minutes or less a day;
