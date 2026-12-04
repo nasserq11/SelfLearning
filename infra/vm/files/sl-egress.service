@@ -1,0 +1,17 @@
+[Unit]
+Description=SelfLearning sandbox egress filter (nftables table inet sl_egress)
+Documentation=file:///etc/selflearning/sl-egress.nft
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target docker.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/selflearning/sl-egress.nft
+ExecReload=/usr/sbin/nft -f /etc/selflearning/sl-egress.nft
+# No ExecStop on purpose: stopping this unit must not open the sandbox.
+
+[Install]
+WantedBy=multi-user.target

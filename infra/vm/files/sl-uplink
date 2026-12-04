@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# sl-uplink: bring the sandbox's update uplink up or down (inside the sandbox).
+#
+#   sudo sl-uplink up       after "sl-fw window open sandbox" on the host
+#   sudo sl-uplink down     before "sl-fw window close sandbox" (or let it close)
+#   sl-uplink status
+#
+# The uplink is the second NIC (net1, on the LAN bridge). Outside an update
+# window the host keeps it unplugged and the nftables table inet sl_egress
+# drops everything this VM would send. "up" adds the NIC to the table's
+# window_ifaces set and asks for a DHCP lease; "down" undoes both.
+set -euo pipefail
+
+CONF=/etc/selflearning/uplink.conf
+NETWORKD_FILE=/run/systemd/network/10-sl-uplink.network
+
+die() {
+	echo "sl-uplink: $*" >&2
+	exit 1
+}
+[[ -r "$CONF" ]] || die "$CONF missing (written by bootstrap-sandbox.sh)"
+UPLINK_MAC=""
+# shellcheck source=/dev/null
+. "$CONF"
+[[ "$UPLINK_MAC" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || die "no valid UPLINK_MAC in $CONF"
+
+iface_of_mac() {
+	local dev
+	for dev in /sys/class/net/*; do
+		[[ "$(cat "$dev/address" 2>/dev/null)" == "$UPLINK_MAC" ]] && {
+			basename -- "$dev"
+			return 0
+		}
+	done
+	return 1
+}
+
+IFACE="$(iface_of_mac)" || die "no NIC with MAC $UPLINK_MAC (was net1 removed on the host?)"
+uses_networkd() { systemctl is-active --quiet systemd-networkd 2>/dev/null; }
+
+up() {
+	[[ "${EUID:-$(id -u)}" -eq 0 ]] || die "run as root"
+	nft add element inet sl_egress window_ifaces "{ \"$IFACE\" }" 2>/dev/null ||
+		echo "sl-uplink: note: egress table not loaded (first bootstrap?)" >&2
+	ip link set "$IFACE" up
+	if uses_networkd; then
+		mkdir -p "$(dirname -- "$NETWORKD_FILE")"
+		printf '[Match]\nMACAddress=%s\n\n[Network]\nDHCP=ipv4\nLinkLocalAddressing=no\nIPv6AcceptRA=no\n\n[DHCPv4]\nRouteMetric=50\n' \
+			"$UPLINK_MAC" >"$NETWORKD_FILE"
+		networkctl reload
+		networkctl reconfigure "$IFACE" || true
+	elif command -v dhcpcd >/dev/null 2>&1; then
+		dhcpcd -4 -w -t 30 "$IFACE" || true
+	elif command -v dhclient >/dev/null 2>&1; then
+		dhclient -4 -1 "$IFACE" || true
+	else
+		die "no DHCP client (systemd-networkd, dhcpcd or dhclient) found"
+	fi
+	local _
+	for _ in $(seq 1 30); do
+		if ip -4 route show default dev "$IFACE" 2>/dev/null | grep -q .; then
+			echo "sl-uplink: $IFACE is up: $(ip -4 -o addr show dev "$IFACE" | awk '{print $4}'), default route via $(ip -4 route show default dev "$IFACE" | awk '{print $3; exit}')"
+			return 0
+		fi
+		sleep 1
+	done
+	die "no DHCP lease on $IFACE after 30 s: is the window open on the host (sl-fw window open sandbox)?"
+}
+
+down() {
+	[[ "${EUID:-$(id -u)}" -eq 0 ]] || die "run as root"
+	if [[ -e "$NETWORKD_FILE" ]]; then
+		rm -f -- "$NETWORKD_FILE"
+		networkctl reload || true
+	fi
+	if command -v dhcpcd >/dev/null 2>&1; then dhcpcd -k "$IFACE" 2>/dev/null || true; fi
+	if command -v dhclient >/dev/null 2>&1; then dhclient -r "$IFACE" 2>/dev/null || true; fi
+	ip -4 addr flush dev "$IFACE" 2>/dev/null || true
+	ip link set "$IFACE" down
+	nft delete element inet sl_egress window_ifaces "{ \"$IFACE\" }" 2>/dev/null || true
+	echo "sl-uplink: $IFACE is down; egress closed"
+}
+
+status() {
+	echo "uplink $IFACE ($UPLINK_MAC): $(cat "/sys/class/net/$IFACE/operstate" 2>/dev/null)"
+	ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print "  address " $4}'
+	if nft list set inet sl_egress window_ifaces 2>/dev/null | grep -q "\"$IFACE\""; then
+		echo "  egress: OPEN on $IFACE"
+	else
+		echo "  egress: closed"
+	fi
+}
+
+case "${1:-}" in
+up) up ;;
+down) down ;;
+status) status ;;
+*)
+	echo "usage: sl-uplink up|down|status" >&2
+	exit 2
+	;;
+esac

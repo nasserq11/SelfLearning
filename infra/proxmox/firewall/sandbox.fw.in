@@ -1,0 +1,29 @@
+# SelfLearning: sandbox VM firewall -> /etc/pve/firewall/@SL_SANDBOX_VMID@.fw
+# Rendered by infra/proxmox/setup-firewall.sh. Everything not listed is dropped.
+#
+# The sandbox opens no connections of its own (replies to the broker's
+# clients pass by connection tracking). net1 is the update uplink: unplugged
+# (link_down=1) and closed here, except during an update window
+# (sl-fw window open sandbox) for apt and image pulls.
+
+[OPTIONS]
+enable: 1
+policy_in: DROP
+policy_out: DROP
+dhcp: 1
+macfilter: 1
+ndp: 1
+radv: 0
+log_level_in: nolog
+log_level_out: info
+
+[IPSET ipfilter-net0]
+@SL_SANDBOX_SBX_IP@
+
+[RULES]
+IN ACCEPT -i net0 -source dc/sl_brain_sbx -p tcp -dport @SL_PORT_BROKER@ # the brain's practice runner
+IN ACCEPT -i net0 -source dc/sl_governor_sbx -p tcp -dport @SL_PORT_BROKER@ # the governor's examiner
+IN SSH(ACCEPT) -i net0 -source dc/sl_governor_sbx # your SSH, through the governor (ssh -J)
+IN Ping(ACCEPT) -i net0 -source dc/sl_governor_sbx
+|OUT DNS(ACCEPT) -i net1 -dest dc/sl_lan_dns # sl:window name lookups during an update window
+|GROUP sl-updates -i net1 # sl:window apt and image pulls (sl-fw window open sandbox)

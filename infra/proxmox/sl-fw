@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# sl-fw: switch SelfLearning's tagged Proxmox firewall rules (see README).
+#
+#   sl-fw window open brain|governor|sandbox|all [--minutes N]   (default 60)
+#   sl-fw window close brain|governor|sandbox|all
+#   sl-fw relay on|off          iPhone relay: governor -> ntfy.sh over HTTPS
+#   sl-fw lan-face on|off       face and eeg reachable from the LAN (else Tailscale only)
+#   sl-fw sync                  refresh the Tailscale and ntfy.sh address sets
+#   sl-fw status
+#
+# An update window enables the VM's rules tagged "sl:window" (HTTP/HTTPS out,
+# for apt and image pulls) and, for the sandbox, plugs in its update uplink
+# (net1 link_down=0). Every window closes by itself after --minutes.
+# Self-contained: needs pvesh, qm, python3 and systemd-run on the Proxmox host.
+set -euo pipefail
+
+SL_BRAIN_VMID=101
+SL_GOVERNOR_VMID=102
+SL_SANDBOX_VMID=103
+SITE_ENV="${SL_SITE_ENV:-/etc/selflearning/proxmox.env}"
+LOG="${SL_FW_LOG:-/var/log/sl-fw.log}"
+if [[ -r "$SITE_ENV" ]]; then
+	# shellcheck source=/dev/null
+	. "$SITE_ENV"
+fi
+SELF="$(readlink -f -- "$0")"
+NODE="${SL_NODE:-$(hostname -s 2>/dev/null || hostname)}"
+DRY=0
+
+usage() {
+	sed -n '2,16p' "$SELF" | sed 's/^# \{0,1\}//'
+	echo "Options: --dry-run (print the changes only). Log: $LOG"
+}
+
+die() {
+	echo "sl-fw: $*" >&2
+	exit 1
+}
+
+log() {
+	local line
+	line="$(date -u +%Y-%m-%dT%H:%M:%SZ) [${SUDO_USER:-${USER:-root}}] $*"
+	echo "$line"
+	((DRY)) || printf '%s\n' "$line" >>"$LOG" 2>/dev/null || true
+}
+
+run() {
+	if ((DRY)); then
+		printf '[dry-run] %s\n' "$*" >&2
+		return 0
+	fi
+	"$@"
+}
+
+vmid_of() {
+	case "$1" in
+	brain) echo "$SL_BRAIN_VMID" ;;
+	governor) echo "$SL_GOVERNOR_VMID" ;;
+	sandbox) echo "$SL_SANDBOX_VMID" ;;
+	*) die "unknown VM '$1' (brain, governor, sandbox)" ;;
+	esac
+}
+
+# Positions of the VM's firewall rules whose comment starts with "sl:<tag>".
+tagged_positions() {
+	local vmid="$1" tag="$2"
+	pvesh get "/nodes/$NODE/qemu/$vmid/firewall/rules" --output-format json |
+		python3 -I -c '
+import json, sys
+tag = "sl:" + sys.argv[1]
+for rule in json.load(sys.stdin):
+    comment = (rule.get("comment") or "").strip()
+    if comment == tag or comment.startswith(tag + " "):
+        print(rule["pos"], rule.get("enable", 1))
+' "$tag"
+}
+
+# Enable (1) or disable (0) every rule of a VM tagged sl:<tag>.
+set_tag() {
+	local vm="$1" tag="$2" want="$3" vmid pos enabled n=0
+	vmid="$(vmid_of "$vm")"
+	if ((DRY)) && ! command -v pvesh >/dev/null 2>&1; then
+		run pvesh set "/nodes/$NODE/qemu/$vmid/firewall/rules/<pos of sl:$tag>" --enable "$want"
+		return 0
+	fi
+	while read -r pos enabled; do
+		[[ -n "$pos" ]] || continue
+		n=$((n + 1))
+		if [[ "$enabled" != "$want" ]]; then
+			run pvesh set "/nodes/$NODE/qemu/$vmid/firewall/rules/$pos" --enable "$want"
+		fi
+	done < <(tagged_positions "$vmid" "$tag")
+	if ((n == 0)); then
+		echo "sl-fw: $vm ($vmid) has no rules tagged sl:$tag; run infra/proxmox/setup-firewall.sh --apply first" >&2
+		return 1
+	fi
+}
+
+# Plug the sandbox's update uplink (net1) in (0) or out (1).
+sandbox_link_down() {
+	local want="$1" net1 new
+	if ((DRY)) && ! command -v qm >/dev/null 2>&1; then
+		run qm set "$SL_SANDBOX_VMID" --net1 "<current net1>,link_down=$want"
+		return 0
+	fi
+	net1="$(qm config "$SL_SANDBOX_VMID" | sed -n 's/^net1: //p')"
+	[[ -n "$net1" ]] || {
+		echo "sl-fw: the sandbox has no net1 (created with --no-uplink?)" >&2
+		return 0
+	}
+	new="$(sed -E 's/,link_down=[01]//' <<<"$net1"),link_down=$want"
+	[[ "$new" == "$net1" ]] || run qm set "$SL_SANDBOX_VMID" --net1 "$new"
+}
+
+window() {
+	local action="$1" target="$2" minutes="$3" vms vm unit
+	if [[ "$target" == all ]]; then vms=(brain governor sandbox); else vms=("$target"); fi
+	for vm in "${vms[@]}"; do
+		vmid_of "$vm" >/dev/null
+		unit="sl-fw-window-$vm"
+		if [[ "$action" == open ]]; then
+			# Before setup-firewall.sh there are no rules to open (the firewall is
+			# off); the sandbox uplink is still plugged in for the bootstrap.
+			set_tag "$vm" window 1 || echo "sl-fw: (no window rules on $vm yet)" >&2
+			if [[ "$vm" == sandbox ]]; then sandbox_link_down 0; fi
+			run systemctl stop "$unit.timer" 2>/dev/null || true
+			run systemctl reset-failed "$unit.service" 2>/dev/null || true
+			run systemd-run --quiet --unit "$unit" --on-active="${minutes}m" --timer-property=RemainAfterElapse=no \
+				--description "SelfLearning: close the update window of $vm" "$SELF" window close "$vm"
+			log "window OPEN for $vm for $minutes min (closes by itself; or: sl-fw window close $vm)"
+			if [[ "$vm" == sandbox ]]; then
+				echo "  in the sandbox: sudo sl-uplink up   (and sudo sl-uplink down when done)"
+			fi
+		else
+			if [[ "$vm" == sandbox ]]; then sandbox_link_down 1; fi
+			set_tag "$vm" window 0 || true
+			if [[ -z "${INVOCATION_ID:-}" ]]; then
+				run systemctl stop "$unit.timer" 2>/dev/null || true
+			fi
+			log "window CLOSED for $vm"
+		fi
+	done
+}
+
+sync_sets() {
+	local derp=""
+	if ((!DRY)); then
+		derp="$(mktemp)"
+		# shellcheck disable=SC2064 # expand now
+		trap "rm -f -- '$derp'" EXIT
+		if command -v curl >/dev/null 2>&1; then
+			curl -fsSL --max-time 30 --proto '=https' -o "$derp" https://login.tailscale.com/derpmap/default || : >"$derp"
+		else
+			wget -q -T 30 -O "$derp" https://login.tailscale.com/derpmap/default || : >"$derp"
+		fi
+	fi
+	SL_FW_DRY="$DRY" python3 -I - "$derp" <<'PY'
+import datetime, ipaddress, json, os, socket, subprocess, sys
+
+DRY = os.environ.get("SL_FW_DRY") == "1"
+KEEP_DAYS = 7
+TAG = "sl-sync seen "
+today = datetime.date.today()
+
+def resolve(name):
+    out = set()
+    try:
+        for info in socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP):
+            out.add(info[4][0])
+    except OSError as exc:
+        print(f"sl-fw sync: cannot resolve {name}: {exc}", file=sys.stderr)
+    return out
+
+def derp_addresses(path):
+    out = set()
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        print("sl-fw sync: DERP map not available; keeping the current DERP addresses", file=sys.stderr)
+        return out
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    for region in (data.get("Regions") or {}).values():
+        for node in region.get("Nodes") or []:
+            for key in ("IPv4", "IPv6"):
+                value = node.get(key)
+                if value and value != "none":
+                    out.add(value)
+    return out
+
+def valid(addresses):
+    good = set()
+    for a in addresses:
+        try:
+            ip = ipaddress.ip_address(a)
+        except ValueError:
+            continue
+        if ip.is_global:
+            good.add(str(ip))
+    return good
+
+def pvesh(*args):
+    cmd = ["pvesh", *args]
+    if DRY and args[0] != "get":
+        print("[dry-run]", " ".join(cmd), file=sys.stderr)
+        return ""
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+def sync(ipset, wanted):
+    path = f"/cluster/firewall/ipset/{ipset}"
+    if DRY and not shutil_which("pvesh"):
+        print(f"[dry-run] {ipset}: would hold {len(wanted)} addresses")
+        return
+    current = {e["cidr"]: e for e in json.loads(pvesh("get", path, "--output-format", "json") or "[]")}
+    stamp = TAG + today.isoformat()
+    added = refreshed = removed = 0
+    for addr in sorted(wanted):
+        if addr in current:
+            if (current[addr].get("comment") or "") != stamp:
+                pvesh("set", f"{path}/{addr}", "--comment", stamp)
+                refreshed += 1
+        else:
+            pvesh("create", path, "--cidr", addr, "--comment", stamp)
+            added += 1
+    for addr, entry in current.items():
+        comment = entry.get("comment") or ""
+        if addr in wanted or not comment.startswith(TAG):
+            continue
+        try:
+            seen = datetime.date.fromisoformat(comment[len(TAG):].strip())
+        except ValueError:
+            continue
+        if (today - seen).days > KEEP_DAYS:
+            pvesh("delete", f"{path}/{addr}")
+            removed += 1
+    print(f"sl-fw sync: {ipset}: {len(wanted)} current addresses, {added} added,"
+          f" {refreshed} refreshed, {removed} expired")
+
+def shutil_which(name):
+    from shutil import which
+    return which(name)
+
+derp_path = sys.argv[1] if len(sys.argv) > 1 else ""
+tailscale = valid(derp_addresses(derp_path))
+for host in ("controlplane.tailscale.com", "login.tailscale.com"):
+    tailscale |= valid(resolve(host))
+relay = valid(resolve("ntfy.sh"))
+if tailscale:
+    sync("sl_tailscale", tailscale)
+else:
+    print("sl-fw sync: no Tailscale addresses found; sl_tailscale left as it is", file=sys.stderr)
+if relay:
+    sync("sl_ntfy_relay", relay)
+else:
+    print("sl-fw sync: ntfy.sh did not resolve; sl_ntfy_relay left as it is", file=sys.stderr)
+PY
+}
+
+status() {
+	local vm vmid
+	for vm in brain governor sandbox; do
+		vmid="$(vmid_of "$vm")"
+		printf '%s (%s):' "$vm" "$vmid"
+		if tagged="$(tagged_positions "$vmid" window 2>/dev/null)" && [[ -n "$tagged" ]]; then
+			if grep -q ' 1$' <<<"$tagged"; then printf ' window OPEN'; else printf ' window closed'; fi
+		else
+			printf ' (no SelfLearning firewall rules)'
+		fi
+		if [[ "$vm" == governor ]] && t="$(tagged_positions "$vmid" ntfy-relay 2>/dev/null)" && [[ -n "$t" ]]; then
+			if grep -q ' 1$' <<<"$t"; then printf ', iPhone relay ON'; else printf ', iPhone relay off'; fi
+		fi
+		if [[ "$vm" == brain ]] && t="$(tagged_positions "$vmid" lan-face 2>/dev/null)" && [[ -n "$t" ]]; then
+			if grep -q ' 1$' <<<"$t"; then printf ', face on LAN ON'; else printf ', face on LAN off'; fi
+		fi
+		if [[ "$vm" == sandbox ]]; then
+			if qm config "$vmid" 2>/dev/null | grep -q '^net1:.*link_down=1'; then printf ', uplink unplugged'; else printf ', uplink PLUGGED IN'; fi
+		fi
+		echo
+	done
+	systemctl list-timers 'sl-fw-*' --no-pager 2>/dev/null || true
+}
+
+[[ $# -gt 0 ]] || {
+	usage
+	exit 2
+}
+args=()
+minutes=60
+while (($#)); do
+	case "$1" in
+	--dry-run) DRY=1 ;;
+	--minutes)
+		[[ "${2-}" =~ ^[1-9][0-9]*$ ]] || die "--minutes needs a number"
+		minutes="$2"
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*) args+=("$1") ;;
+	esac
+	shift
+done
+((minutes <= 720)) || die "--minutes: at most 720 (12 h); open a new window later if needed"
+if ((!DRY)) && [[ "${EUID:-$(id -u)}" -ne 0 ]]; then die "run as root on the Proxmox host"; fi
+if ((!DRY)) && ! command -v pvesh >/dev/null 2>&1; then die "pvesh not found; this runs on the Proxmox host"; fi
+
+case "${args[0]:-}" in
+window)
+	[[ "${args[1]:-}" == open || "${args[1]:-}" == close ]] || die "usage: sl-fw window open|close VM [--minutes N]"
+	[[ -n "${args[2]:-}" ]] || die "which VM? brain, governor, sandbox or all"
+	window "${args[1]}" "${args[2]}" "$minutes"
+	;;
+relay)
+	case "${args[1]:-}" in
+	on)
+		set_tag governor ntfy-relay 1
+		log "iPhone relay ON: the governor may reach ntfy.sh over HTTPS"
+		;;
+	off)
+		set_tag governor ntfy-relay 0
+		log "iPhone relay OFF"
+		;;
+	*) die "usage: sl-fw relay on|off" ;;
+	esac
+	;;
+lan-face)
+	case "${args[1]:-}" in
+	on)
+		set_tag brain lan-face 1
+		log "face and eeg reachable from the LAN"
+		;;
+	off)
+		set_tag brain lan-face 0
+		log "face and eeg: Tailscale only"
+		;;
+	*) die "usage: sl-fw lan-face on|off" ;;
+	esac
+	;;
+sync) sync_sets ;;
+status) status ;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac

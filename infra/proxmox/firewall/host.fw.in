@@ -1,0 +1,19 @@
+# SelfLearning: Proxmox host firewall -> /etc/pve/nodes/<node>/host.fw
+# Rendered by infra/proxmox/setup-firewall.sh.
+#
+# These rules run in order and before Proxmox's built-in management rules (web
+# UI, SSH from the local network), so the DROP lines also close the web UI and
+# SSH to the VMs. Your own devices on the LAN keep the built-in access.
+
+[OPTIONS]
+enable: 1
+
+[RULES]
+IN NTP(ACCEPT) -source dc/sl_brain_lan # chrony on the host serves time to the brain
+IN NTP(ACCEPT) -source dc/sl_governor_lan # and to the governor
+IN ACCEPT -source dc/sl_brain_lan -p tcp -dport @SL_PORT_NUT@ # NUT: UPS events for the brain
+IN ACCEPT -source dc/sl_governor_lan -p tcp -dport @SL_PORT_NUT@ # NUT: UPS events for the governor
+IN ACCEPT -source dc/sl_governor_lan -p tcp -dport 8006 # Proxmox API for the governor's scoped token
+IN DROP -source dc/sl_brain_lan # the brain has no Proxmox access at all (no web UI, no SSH)
+IN DROP -source dc/sl_governor_lan # the governor only gets the API port above
+IN ACCEPT -source dc/sl_admin -p tcp -dport 8007 # Proxmox Backup Server web UI, if PBS runs on this host

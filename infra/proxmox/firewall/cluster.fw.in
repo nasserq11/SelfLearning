@@ -1,0 +1,43 @@
+# SelfLearning: Proxmox datacenter firewall -> /etc/pve/firewall/cluster.fw
+# Rendered by infra/proxmox/setup-firewall.sh from firewall/cluster.fw.in;
+# edit the template (or defaults.env / proxmox.env) and re-run the script.
+#
+# The host keeps Proxmox's built-in management access (web UI 8006, SSH 22,
+# VNC console) from the local network; host.fw narrows it for the VMs.
+# Rules tagged "sl:<name>" in the VM files are switched by sl-fw.
+
+[OPTIONS]
+enable: @FW_ENABLE@
+policy_in: DROP
+policy_out: ACCEPT
+
+[ALIASES]
+sl_lan @SL_LAN_CIDR@ # your LAN
+sl_admin @SL_ADMIN_CIDR@ # devices allowed to SSH into the VMs
+sl_lan_dns @SL_LAN_DNS@ # DNS resolver on the LAN
+sl_host_lan @SL_HOST_LAN_IP@ # this Proxmox host
+sl_brain_lan @SL_BRAIN_LAN_IP@ # brain VM, LAN
+sl_governor_lan @SL_GOVERNOR_LAN_IP@ # governor VM, LAN
+sl_brain_gov @SL_BRAIN_GOV_IP@ # brain on gov-link
+sl_governor_gov @SL_GOVERNOR_GOV_IP@ # governor on gov-link
+sl_brain_exam @SL_BRAIN_EXAM_IP@ # brain on exam-link
+sl_governor_exam @SL_GOVERNOR_EXAM_IP@ # governor on exam-link
+sl_brain_sbx @SL_BRAIN_SBX_IP@ # brain on sandbox-vlan
+sl_governor_sbx @SL_GOVERNOR_SBX_IP@ # governor on sandbox-vlan
+sl_sandbox_sbx @SL_SANDBOX_SBX_IP@ # sandbox on sandbox-vlan
+
+[IPSET sl_tailscale] # Tailscale control plane and DERP relays (sl-fw sync, hourly)
+@IPSET_SL_TAILSCALE@
+[IPSET sl_ntfy_relay] # ntfy.sh, used only while the iPhone relay is on (sl-fw sync)
+@IPSET_SL_NTFY_RELAY@
+
+[group sl-tailscale] # Tailscale: control plane and DERP over HTTPS, STUN, direct WireGuard
+OUT ACCEPT -p tcp -dest +dc/sl_tailscale -dport 443 # control plane, DERP relays
+OUT ACCEPT -p tcp -dest +dc/sl_tailscale -dport 80 # captive-portal and DERP probes
+OUT ACCEPT -p udp -dest +dc/sl_tailscale -dport 3478 # STUN
+OUT ACCEPT -p udp -sport @SL_TAILSCALE_PORT@ # direct WireGuard to your devices
+IN ACCEPT -p udp -dport @SL_TAILSCALE_PORT@ # direct WireGuard from your devices
+
+[group sl-updates] # update window: package and image downloads over HTTP(S), anywhere
+OUT ACCEPT -p tcp -dport 80 # apt mirrors
+OUT ACCEPT -p tcp -dport 443 # apt, Docker registries, model downloads

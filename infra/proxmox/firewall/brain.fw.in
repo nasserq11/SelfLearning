@@ -1,0 +1,50 @@
+# SelfLearning: brain VM firewall -> /etc/pve/firewall/@SL_BRAIN_VMID@.fw
+# Rendered by infra/proxmox/setup-firewall.sh. Everything not listed is dropped
+# in both directions. Rules tagged sl:<name> start disabled ("|") and are
+# switched with sl-fw on the host.
+#
+# NICs: net0 LAN (vmbr0), net1 gov-link, net2 exam-link, net3 sandbox-vlan.
+# The brain's internet: none, except Tailscale, and apt/Docker pulls during
+# an update window you open (sl-fw window open brain). From the child stage
+# (M7) the fetch proxy gets its own rule here; inside the VM only the fetch
+# proxy container may use it.
+
+[OPTIONS]
+enable: 1
+policy_in: DROP
+policy_out: DROP
+dhcp: 1
+macfilter: 1
+ndp: 1
+radv: 0
+log_level_in: nolog
+log_level_out: info
+
+[IPSET ipfilter-net0] # the brain may only send from its own addresses (no spoofing)
+@SL_BRAIN_LAN_IP@
+[IPSET ipfilter-net1]
+@SL_BRAIN_GOV_IP@
+[IPSET ipfilter-net2]
+@SL_BRAIN_EXAM_IP@
+[IPSET ipfilter-net3]
+@SL_BRAIN_SBX_IP@
+
+[RULES]
+IN DROP -i net0 -source dc/sl_governor_lan # the governor talks to the brain on gov-link and exam-link only
+IN SSH(ACCEPT) -i net0 -source dc/sl_admin # your SSH from the LAN
+IN Ping(ACCEPT) -i net0 -source dc/sl_lan
+|IN ACCEPT -i net0 -source dc/sl_lan -p tcp -dport @SL_PORTS_FACE@ # sl:lan-face face and eeg on the LAN (opt-in; Tailscale needs no rule)
+OUT DNS(ACCEPT) -i net0 -dest dc/sl_lan_dns # name lookups (Tailscale, update windows)
+OUT NTP(ACCEPT) -i net0 -dest dc/sl_host_lan # time from the Proxmox host
+OUT ACCEPT -i net0 -dest dc/sl_host_lan -p tcp -dport @SL_PORT_NUT@ # UPS events from NUT on the host
+GROUP sl-tailscale -i net0 # Tailscale, so you reach face and eeg from your devices
+|GROUP sl-updates -i net0 # sl:window apt and Docker pulls (sl-fw window open brain)
+IN ACCEPT -i net1 -source dc/sl_governor_gov -p tcp -dport @SL_PORT_LLM_PROBE@ # llm-main probe port
+IN ACCEPT -i net1 -source dc/sl_governor_gov -p tcp -dport @SL_PORT_PG@ # Postgres, read-only role
+IN ACCEPT -i net1 -source dc/sl_governor_gov -p tcp -dport @SL_PORT_NATS_LEAF@ # NATS leafnode for the AUDIT mirror
+IN ACCEPT -i net1 -source dc/sl_governor_gov -p tcp -dport @SL_PORTS_SCRAPE@ # Prometheus scrapes
+IN Ping(ACCEPT) -i net1 -source dc/sl_governor_gov
+OUT ACCEPT -i net1 -dest dc/sl_governor_gov -p tcp -dport @SL_PORT_NTFY@ # sl-outreach pushes to ntfy
+OUT ACCEPT -i net1 -dest dc/sl_governor_gov -p tcp -dport @SL_PORT_ARTIFACTS@ # pull signed jobs and artifacts
+IN ACCEPT -i net2 -source dc/sl_governor_exam -p tcp -dport @SL_PORTS_EXAM@ # only the governor reaches llm-eval
+OUT ACCEPT -i net3 -dest dc/sl_sandbox_sbx -p tcp -dport @SL_PORT_BROKER@ # practice runs on the sandbox broker

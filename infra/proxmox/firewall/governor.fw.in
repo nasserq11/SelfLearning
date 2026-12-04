@@ -1,0 +1,52 @@
+# SelfLearning: governor VM firewall -> /etc/pve/firewall/@SL_GOVERNOR_VMID@.fw
+# Rendered by infra/proxmox/setup-firewall.sh. Everything not listed is dropped.
+#
+# The governor's only way out: NTP, Tailscale (control plane and DERP), the
+# host's NUT and Proxmox API ports, update windows you open
+# (sl-fw window open governor) and, only while the iPhone relay is switched
+# on (sl-fw relay on), HTTPS to ntfy.sh.
+
+[OPTIONS]
+enable: 1
+policy_in: DROP
+policy_out: DROP
+dhcp: 1
+macfilter: 1
+ndp: 1
+radv: 0
+log_level_in: nolog
+log_level_out: info
+
+[IPSET ipfilter-net0]
+@SL_GOVERNOR_LAN_IP@
+[IPSET ipfilter-net1]
+@SL_GOVERNOR_GOV_IP@
+[IPSET ipfilter-net2]
+@SL_GOVERNOR_EXAM_IP@
+[IPSET ipfilter-net3]
+@SL_GOVERNOR_SBX_IP@
+
+[RULES]
+IN DROP -i net0 -source dc/sl_brain_lan # the brain talks to the governor on gov-link only, never over the LAN
+IN SSH(ACCEPT) -i net0 -source dc/sl_admin # your SSH from the LAN (also the jump host to the sandbox)
+IN Ping(ACCEPT) -i net0 -source dc/sl_lan
+IN ACCEPT -i net0 -source dc/sl_lan -p tcp -dport @SL_PORT_APPROVAL@ # approval page (HTTPS) on the LAN
+IN ACCEPT -i net0 -source dc/sl_lan -p tcp -dport @SL_PORT_NTFY@ # ntfy for your phone on the LAN
+OUT DNS(ACCEPT) -i net0 -dest dc/sl_lan_dns # name lookups
+OUT NTP(ACCEPT) -i net0 # time (chrony prefers the Proxmox host)
+OUT ACCEPT -i net0 -dest dc/sl_host_lan -p tcp -dport @SL_PORT_NUT@ # UPS events from NUT on the host
+OUT ACCEPT -i net0 -dest dc/sl_host_lan -p tcp -dport 8006 # Proxmox API: snapshot, back up, stop, start the brain
+GROUP sl-tailscale -i net0 # Tailscale
+|OUT ACCEPT -i net0 -dest +dc/sl_ntfy_relay -p tcp -dport 443 # sl:ntfy-relay iPhone pushes via ntfy.sh (sl-fw relay on)
+|GROUP sl-updates -i net0 # sl:window apt and Docker pulls (sl-fw window open governor)
+IN ACCEPT -i net1 -source dc/sl_brain_gov -p tcp -dport @SL_PORT_NTFY@ # the brain writes sl-outreach only
+IN ACCEPT -i net1 -source dc/sl_brain_gov -p tcp -dport @SL_PORT_ARTIFACTS@ # the brain pulls signed artifacts
+IN Ping(ACCEPT) -i net1 -source dc/sl_brain_gov
+OUT ACCEPT -i net1 -dest dc/sl_brain_gov -p tcp -dport @SL_PORT_LLM_PROBE@ # probes of llm-main
+OUT ACCEPT -i net1 -dest dc/sl_brain_gov -p tcp -dport @SL_PORT_PG@ # read-only database access
+OUT ACCEPT -i net1 -dest dc/sl_brain_gov -p tcp -dport @SL_PORT_NATS_LEAF@ # AUDIT mirror (NATS leafnode)
+OUT ACCEPT -i net1 -dest dc/sl_brain_gov -p tcp -dport @SL_PORTS_SCRAPE@ # Prometheus scrapes
+OUT Ping(ACCEPT) -i net1 -dest dc/sl_brain_gov
+OUT ACCEPT -i net2 -dest dc/sl_brain_exam -p tcp -dport @SL_PORTS_EXAM@ # the night exam on llm-eval
+OUT ACCEPT -i net3 -dest dc/sl_sandbox_sbx -p tcp -dport @SL_PORT_BROKER@ # examiner checks on the sandbox broker
+OUT SSH(ACCEPT) -i net3 -dest dc/sl_sandbox_sbx # your SSH jump into the sandbox (ssh -J)

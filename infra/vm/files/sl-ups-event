@@ -1,0 +1,27 @@
+#!/bin/sh
+# sl-ups-event: called by upssched (NUT) in the brain and governor VMs.
+#
+# Contract for later milestones (gpu-steward in M4b, alarms in M4a):
+#   /srv/selflearning/run/ups/state holds one line "<event> <UTC time>":
+#     onbatt-2min  mains has been off for 2 minutes: checkpoint the trainer
+#                  within 60 s and stop; serve in DAY or SAFE mode
+#     online       mains is back (the brain still never resumes training)
+#     lowbatt      battery at the low mark: the host is shutting the VMs down
+#     fsd          forced shutdown from the host
+#   Every event is also logged to syslog (tag sl-ups).
+# The host's upsmon, not this script, shuts the machines down.
+set -eu
+
+event="${1:-unknown}"
+case "$event" in
+onbatt-2min | online | lowbatt | fsd) ;;
+*) event="unknown" ;;
+esac
+dir=/srv/selflearning/run/ups
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+mkdir -p "$dir"
+tmp="$dir/.state.$$"
+printf '%s %s\n' "$event" "$now" >"$tmp"
+mv -f "$tmp" "$dir/state"
+logger -t sl-ups "UPS event $event (${UPSNAME:-ups}): written to $dir/state"
+exit 0

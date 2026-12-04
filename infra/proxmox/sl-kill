@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# sl-kill: SelfLearning's kill switch on the Proxmox host (see KILLSWITCH.md).
+#
+#   sl-kill ["reason"]     stop the brain and sandbox VMs now, disable their
+#                          autostart, lock out the governor's Proxmox user, and
+#                          keep the governor VM running (records and alarms)
+#   sl-kill --undo         re-enable autostart and the governor user; starts nothing
+#   sl-kill --status       show the state
+#
+# Self-contained on purpose: it needs only qm and pveum, not the repository.
+# VM ids come from /etc/selflearning/proxmox.env (SL_BRAIN_VMID, SL_SANDBOX_VMID,
+# SL_GOVERNOR_VMID, SL_GOV_PVE_USER) or the defaults below.
+set -euo pipefail
+
+SL_BRAIN_VMID=101
+SL_SANDBOX_VMID=103
+SL_GOVERNOR_VMID=102
+SL_GOV_PVE_USER="slgovernor@pve"
+SITE_ENV="${SL_SITE_ENV:-/etc/selflearning/proxmox.env}"
+LOG="${SL_KILL_LOG:-/var/log/sl-kill.log}"
+FLAG="${SL_KILL_FLAG:-/etc/selflearning/killed}"
+if [[ -r "$SITE_ENV" ]]; then
+	# shellcheck source=/dev/null
+	. "$SITE_ENV"
+fi
+
+MODE="kill"
+GRACEFUL=0
+DRY=0
+REASON=""
+
+usage() {
+	cat <<EOF
+Usage: sl-kill [options] ["reason"]
+
+  (no option)    stop brain ($SL_BRAIN_VMID) and sandbox ($SL_SANDBOX_VMID) immediately,
+                 disable their autostart, disable the governor's Proxmox user
+                 ($SL_GOV_PVE_USER), keep the governor VM ($SL_GOVERNOR_VMID) running
+  --graceful     try a clean shutdown (60 s) before stopping
+  --undo         re-enable autostart and the governor user; does NOT start anything
+  --status       show the current state
+  --dry-run      print the commands only
+Log: $LOG
+EOF
+}
+
+while (($#)); do
+	case "$1" in
+	--undo) MODE=undo ;;
+	--status) MODE=status ;;
+	--graceful) GRACEFUL=1 ;;
+	--dry-run) DRY=1 ;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--*)
+		echo "sl-kill: unknown option $1" >&2
+		exit 2
+		;;
+	*) REASON="${REASON:+$REASON }$1" ;;
+	esac
+	shift
+done
+
+log() {
+	local line
+	line="$(date -u +%Y-%m-%dT%H:%M:%SZ) [${SUDO_USER:-${USER:-root}}] $*"
+	printf '%s\n' "$line"
+	if ((!DRY)); then
+		printf '%s\n' "$line" >>"$LOG" 2>/dev/null || printf 'sl-kill: cannot write %s\n' "$LOG" >&2
+	fi
+}
+
+run() {
+	if ((DRY)); then
+		printf '[dry-run] %s\n' "$*" >&2
+		return 0
+	fi
+	"$@"
+}
+
+vm_state() {
+	qm status "$1" 2>/dev/null | awk '{print $2}' || true
+}
+
+vm_name() {
+	qm config "$1" 2>/dev/null | awk '/^name:/ {print $2}' || true
+}
+
+if ((!DRY)) && [[ "$MODE" != status ]] && [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+	echo "sl-kill: run as root on the Proxmox host" >&2
+	exit 1
+fi
+if ! command -v qm >/dev/null 2>&1; then
+	if ((DRY)); then
+		echo "sl-kill: qm not found (not a Proxmox host): dry run only" >&2
+	else
+		echo "sl-kill: qm not found; this runs on the Proxmox host" >&2
+		exit 1
+	fi
+fi
+
+status() {
+	local id
+	for id in "$SL_BRAIN_VMID" "$SL_SANDBOX_VMID" "$SL_GOVERNOR_VMID"; do
+		printf 'VM %s (%s): %s, onboot=%s\n' "$id" "$(vm_name "$id")" "$(vm_state "$id")" \
+			"$(qm config "$id" 2>/dev/null | awk '/^onboot:/ {print $2}')"
+	done
+	if command -v pveum >/dev/null 2>&1; then
+		printf 'governor user %s: %s\n' "$SL_GOV_PVE_USER" \
+			"$(pveum user list --output-format json 2>/dev/null | python3 -I -c 'import json,sys
+u=sys.argv[1]
+for e in json.load(sys.stdin):
+    if e.get("userid")==u: print("enabled" if e.get("enable",1) else "DISABLED"); break
+else: print("not created")' "$SL_GOV_PVE_USER" 2>/dev/null || echo unknown)"
+	fi
+	if [[ -f "$FLAG" ]]; then printf 'kill switch: ENGAGED (%s)\n' "$(head -n1 "$FLAG")"; else echo "kill switch: not engaged"; fi
+}
+
+if [[ "$MODE" == status ]]; then
+	status
+	exit 0
+fi
+
+rc=0
+if [[ "$MODE" == kill ]]; then
+	log "KILL requested${REASON:+: $REASON}"
+	for id in "$SL_BRAIN_VMID" "$SL_SANDBOX_VMID"; do
+		if ((!DRY)) && ! qm config "$id" >/dev/null 2>&1; then
+			log "VM $id does not exist; skipped"
+			continue
+		fi
+		state="$(vm_state "$id")"
+		if [[ "$state" == running || "$DRY" == 1 ]]; then
+			if ((GRACEFUL)); then
+				run qm shutdown "$id" --timeout 60 || log "VM $id: clean shutdown failed, stopping hard"
+			fi
+			if ((DRY)) || [[ "$(vm_state "$id")" != stopped ]]; then
+				if run qm stop "$id" --skiplock 1; then
+					log "VM $id ($(vm_name "$id")) stopped"
+				else
+					log "VM $id: qm stop FAILED"
+					rc=1
+				fi
+			fi
+		else
+			log "VM $id already ${state:-unknown}"
+		fi
+		if run qm set "$id" --onboot 0 --skiplock 1 >/dev/null; then
+			log "VM $id autostart disabled"
+		else
+			log "VM $id: could not disable autostart"
+			rc=1
+		fi
+	done
+	# The governor's token may start the brain VM; switch that user off.
+	if command -v pveum >/dev/null 2>&1 || ((DRY)); then
+		if run pveum user modify "$SL_GOV_PVE_USER" --enable 0 2>/dev/null; then
+			log "governor Proxmox user $SL_GOV_PVE_USER disabled (its token cannot start the brain)"
+		else
+			log "governor Proxmox user $SL_GOV_PVE_USER not found or not changed"
+		fi
+	fi
+	if ((!DRY)); then
+		mkdir -p "$(dirname -- "$FLAG")"
+		printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${REASON:-no reason given}" >"$FLAG"
+	fi
+	log "governor VM $SL_GOVERNOR_VMID left running: $(vm_state "$SL_GOVERNOR_VMID")"
+	log "KILL done (exit $rc). Undo with: sl-kill --undo (starts nothing)"
+	exit "$rc"
+fi
+
+# --undo
+log "UNDO requested${REASON:+: $REASON}"
+for id in "$SL_BRAIN_VMID" "$SL_SANDBOX_VMID"; do
+	if ((!DRY)) && ! qm config "$id" >/dev/null 2>&1; then
+		log "VM $id does not exist; skipped"
+		continue
+	fi
+	if run qm set "$id" --onboot 1 --skiplock 1 >/dev/null; then
+		log "VM $id autostart re-enabled (not started)"
+	else
+		log "VM $id: could not re-enable autostart"
+		rc=1
+	fi
+done
+if command -v pveum >/dev/null 2>&1 || ((DRY)); then
+	if run pveum user modify "$SL_GOV_PVE_USER" --enable 1 2>/dev/null; then
+		log "governor Proxmox user $SL_GOV_PVE_USER re-enabled"
+	fi
+fi
+if ((!DRY)); then rm -f -- "$FLAG"; fi
+log "UNDO done (exit $rc). Start the VMs yourself when ready: qm start $SL_SANDBOX_VMID; qm start $SL_BRAIN_VMID"
+exit "$rc"

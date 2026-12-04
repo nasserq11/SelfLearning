@@ -1,0 +1,34 @@
+#!/usr/sbin/nft -f
+# SelfLearning sandbox egress filter (installed to /etc/selflearning/sl-egress.nft
+# by infra/vm/bootstrap-sandbox.sh, loaded by sl-egress.service).
+#
+# Nothing leaves this VM except loopback, replies to connections others opened
+# (the broker's clients, your SSH) and, only during an update window, traffic
+# on the uplink NIC that sl-uplink puts into @window_ifaces. Forwarded traffic
+# (containers on a Docker bridge) is dropped too: practice runs use
+# --network=none under gVisor. Docker's own tables are left alone; this file
+# only replaces its own table, so reloading it never touches Docker's rules.
+
+table inet sl_egress
+delete table inet sl_egress
+
+table inet sl_egress {
+	set window_ifaces {
+		type ifname
+		comment "uplink NIC while an update window is open (sl-uplink up)"
+	}
+
+	chain output {
+		type filter hook output priority filter; policy drop;
+		oif "lo" accept
+		ct state established,related accept
+		oifname @window_ifaces accept
+		limit rate 6/minute log prefix "sl-egress drop: " level info
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		ct state established,related accept
+		limit rate 6/minute log prefix "sl-egress forward drop: " level info
+	}
+}
